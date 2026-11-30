@@ -29,6 +29,8 @@ struct StorObserved {
 	std::string catalog_data_seen;
 	std::string user_data_seen;
 	int catalog_data_destroyed = 0;
+	//! Created on the remote after the first listing.
+	bool late_objects = false;
 };
 StorObserved stor_observed;
 
@@ -100,6 +102,10 @@ void StorListSchemas(duckdb_v2_storage_list_info_handle info, duckdb_v2_context_
 		auto ident = Convert(name);
 		duckdb_v2_storage_list_info_add_name(info, &ident, err);
 	}
+	if (stor_observed.late_objects) {
+		auto ident = Convert("late");
+		duckdb_v2_storage_list_info_add_name(info, &ident, err);
+	}
 }
 
 void StorListTables(duckdb_v2_storage_list_info_handle info, duckdb_v2_context_handle,
@@ -117,6 +123,11 @@ void StorListTables(duckdb_v2_storage_list_info_handle info, duckdb_v2_context_h
 		tables = {"Orders", "Items", "Bad", "Ghost", "Broken", "Lateral"};
 	} else if (schema_name == "hr") {
 		tables = {"people"};
+		if (stor_observed.late_objects) {
+			tables.push_back("contracts");
+		}
+	} else if (schema_name == "late") {
+		tables = {"arrivals"};
 	}
 	for (auto table : tables) {
 		auto ident = Convert(table);
@@ -188,6 +199,10 @@ void StorBindTable(duckdb_v2_storage_bind_info_handle info, duckdb_v2_context_ha
 		StorAddBigint(info, context, 3, err);
 	} else if (qualified == "Sales.Broken") {
 		StorFail(err, "the remote table is unreadable");
+	} else if (qualified == "hr.contracts" || qualified == "late.arrivals") {
+		StorSetFunction(info, "repeat", err);
+		StorAddBigint(info, context, 7, err);
+		StorAddBigint(info, context, 2, err);
 	} else if (qualified == "hr.people") {
 		// A named argument.
 		StorSetFunction(info, "test_all_types", err);
@@ -390,6 +405,42 @@ TEST_CASE("V2 storage extension: listings, unknown tables and errors", "[capi_v2
 	REQUIRE(StorErrorText(fx.conn, "SELECT * FROM r.Orders") != "<no error>");
 	// A typo suggests by name.
 	REQUIRE(StorContains(StorErrorText(fx.conn, "SELECT * FROM r.Sales.Orderz"), "Orders"));
+}
+
+TEST_CASE("V2 storage extension: objects created after the listing are found", "[capi_v2][storage_extension]") {
+	EnvFixture fx;
+	StorReset();
+	StorRegister(fx);
+	ExecSQL(fx.conn, "ATTACH 'remote-db' AS r (TYPE stor)");
+
+	REQUIRE(StorQueryI64(fx.conn, "SELECT count(*) FROM r.hr.people") == std::vector<int64_t> {3});
+	REQUIRE(stor_observed.list_schema_calls == 1);
+	REQUIRE(stor_observed.list_table_calls["hr"] == 1);
+
+	// A miss asks the remote again, and still fails when the remote does not have the name.
+	REQUIRE(StorContains(StorErrorText(fx.conn, "SELECT * FROM r.hr.contracts"), "contracts"));
+	REQUIRE(stor_observed.list_table_calls["hr"] > 1);
+	REQUIRE(StorContains(StorErrorText(fx.conn, "SELECT * FROM r.late.arrivals"), "late"));
+	REQUIRE(stor_observed.list_schema_calls > 1);
+
+	stor_observed.late_objects = true;
+	auto table_calls = stor_observed.list_table_calls["hr"];
+	auto schema_calls = stor_observed.list_schema_calls;
+	REQUIRE(StorQueryI64(fx.conn, "SELECT * FROM r.hr.contracts ORDER BY 1") == std::vector<int64_t> {7, 7});
+	REQUIRE(StorQueryI64(fx.conn, "SELECT * FROM r.late.arrivals ORDER BY 1") == std::vector<int64_t> {7, 7});
+	REQUIRE(stor_observed.list_table_calls["hr"] == table_calls + 1);
+	REQUIRE(stor_observed.list_schema_calls == schema_calls + 1);
+
+	// Once listed, a name does not ask again, and earlier names keep working.
+	REQUIRE(StorQueryI64(fx.conn, "SELECT * FROM r.hr.contracts ORDER BY 1") == std::vector<int64_t> {7, 7});
+	REQUIRE(StorQueryI64(fx.conn, "SELECT * FROM r.late.arrivals ORDER BY 1") == std::vector<int64_t> {7, 7});
+	REQUIRE(StorQueryI64(fx.conn, "SELECT count(*) FROM r.hr.people") == std::vector<int64_t> {3});
+	REQUIRE(stor_observed.list_table_calls["hr"] == table_calls + 1);
+	REQUIRE(stor_observed.list_table_calls["late"] == 1);
+	REQUIRE(stor_observed.list_schema_calls == schema_calls + 1);
+	REQUIRE(StorQueryStrings(fx.conn,
+	                         "SELECT table_name FROM duckdb_tables() WHERE database_name = 'r' AND schema_name = 'hr' "
+	                         "ORDER BY 1") == std::vector<std::string> {"contracts", "people"});
 }
 
 TEST_CASE("V2 storage extension: the catalog is read-only", "[capi_v2][storage_extension]") {
