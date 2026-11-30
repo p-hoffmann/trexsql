@@ -340,6 +340,9 @@ public:
 private:
 	//! Loads the schema list on first use. False when it is not loaded and cannot be without a client context.
 	bool EnsureSchemas(optional_ptr<ClientContext> context);
+	//! Asks the extension for its schemas and adds the ones it has not reported before.
+	void ListSchemas(ClientContext &context);
+	optional_ptr<SchemaCatalogEntry> FindSchema(const Identifier &schema_name);
 
 	string type_name;
 	string path;
@@ -365,9 +368,6 @@ public:
 			return;
 		}
 		auto names = TableNames(context);
-		if (!names) {
-			return;
-		}
 		for (auto &table_name : *names) {
 			optional_ptr<CatalogEntry> entry;
 			try {
@@ -387,7 +387,10 @@ public:
 			return;
 		}
 		lock_guard<mutex> guard(tables_lock);
-		for (auto &table_name : table_names) {
+		if (!table_names) {
+			return;
+		}
+		for (auto &table_name : *table_names) {
 			auto entry = tables.find(table_name);
 			if (entry != tables.end() && entry->second) {
 				callback(*entry->second);
@@ -410,9 +413,6 @@ public:
 			return result;
 		}
 		auto names = TableNames(*transaction.context);
-		if (!names) {
-			return result;
-		}
 		for (auto &table_name : *names) {
 			auto score = StringUtil::SimilarityRating(table_name.GetIdentifierName(), lookup_info.GetEntryName());
 			if (score > result.score) {
@@ -450,43 +450,67 @@ public:
 	}
 
 private:
-	//! The listed table names, loaded on first use; null when they cannot be loaded.
-	optional_ptr<const vector<Identifier>> TableNames(ClientContext &context) {
+	//! The listed table names, loaded on first use. A snapshot: listing again replaces it.
+	shared_ptr<const vector<Identifier>> TableNames(ClientContext &context) {
 		{
 			lock_guard<mutex> guard(tables_lock);
-			if (tables_loaded) {
-				return &table_names;
+			if (table_names) {
+				return table_names;
 			}
 		}
+		return ListTables(context);
+	}
+
+	//! Asks the extension for the tables of this schema and adds the ones it has not reported before.
+	shared_ptr<const vector<Identifier>> ListTables(ClientContext &context) {
 		// Callbacks run unlocked: they may query the catalog of this very database.
 		CV2StorageListInfo info(storage_catalog.Callbacks(), storage_catalog.CatalogData());
 		info.schema = name;
 		InvokeStorageCallback(storage_catalog.Callbacks().list_tables, info, context);
 
 		lock_guard<mutex> guard(tables_lock);
-		if (!tables_loaded) {
-			table_names = std::move(info.out_names);
-			for (auto &table_name : table_names) {
-				listed.insert(table_name);
+		auto names = table_names ? make_shared_ptr<vector<Identifier>>(*table_names)
+		                         : make_shared_ptr<vector<Identifier>>();
+		for (auto &table_name : info.out_names) {
+			if (listed.insert(table_name).second) {
+				names->push_back(table_name);
 			}
-			tables_loaded = true;
 		}
-		return &table_names;
+		table_names = std::move(names);
+		return table_names;
+	}
+
+	//! The listed spelling of a table, which is what the extension knows it by. False when it is not listed.
+	bool FindListed(const Identifier &requested, Identifier &table_name) {
+		lock_guard<mutex> guard(tables_lock);
+		auto listed_entry = listed.find(requested);
+		if (listed_entry == listed.end()) {
+			return false;
+		}
+		table_name = *listed_entry;
+		return true;
 	}
 
 	optional_ptr<CatalogEntry> GetTable(ClientContext &context, const Identifier &requested) {
-		if (!TableNames(context)) {
-			return nullptr;
-		}
-		Identifier table_name;
+		bool listed_now;
 		{
 			lock_guard<mutex> guard(tables_lock);
-			auto listed_entry = listed.find(requested);
-			if (listed_entry == listed.end()) {
+			listed_now = !table_names;
+		}
+		TableNames(context);
+		Identifier table_name;
+		if (!FindListed(requested, table_name)) {
+			// The table may have been created since the schema was listed.
+			if (listed_now) {
 				return nullptr;
 			}
-			// The listed spelling, not the requested one, is what the extension knows the table by.
-			table_name = *listed_entry;
+			ListTables(context);
+			if (!FindListed(requested, table_name)) {
+				return nullptr;
+			}
+		}
+		{
+			lock_guard<mutex> guard(tables_lock);
 			auto entry = tables.find(table_name);
 			if (entry != tables.end()) {
 				return entry->second.get();
@@ -530,8 +554,8 @@ private:
 	CV2StorageCatalog &storage_catalog;
 
 	mutex tables_lock;
-	bool tables_loaded = false;
-	vector<Identifier> table_names;
+	//! Null until the schema is first listed.
+	shared_ptr<const vector<Identifier>> table_names;
 	identifier_set_t listed;
 	//! A null entry caches a listed table the bind callback declined.
 	identifier_map_t<unique_ptr<CV2StorageTableEntry>> tables;
@@ -547,33 +571,54 @@ bool CV2StorageCatalog::EnsureSchemas(optional_ptr<ClientContext> context) {
 	if (!context) {
 		return false;
 	}
+	ListSchemas(*context);
+	return true;
+}
+
+void CV2StorageCatalog::ListSchemas(ClientContext &context) {
 	CV2StorageListInfo info(*callbacks, CatalogData());
-	InvokeStorageCallback(callbacks->list_schemas, info, *context);
+	InvokeStorageCallback(callbacks->list_schemas, info, context);
 
 	lock_guard<mutex> guard(schemas_lock);
-	if (!schemas_loaded) {
-		for (auto &schema_name : info.out_names) {
-			CreateSchemaInfo create_info;
-			create_info.SetSchema(schema_name);
-			create_info.internal = false;
-			auto schema = make_uniq<CV2StorageSchemaEntry>(*this, create_info);
-			schemas_by_name[schema_name] = schema.get();
-			schemas.push_back(std::move(schema));
+	for (auto &schema_name : info.out_names) {
+		if (schemas_by_name.find(schema_name) != schemas_by_name.end()) {
+			continue;
 		}
-		schemas_loaded = true;
+		CreateSchemaInfo create_info;
+		create_info.SetSchema(schema_name);
+		create_info.internal = false;
+		auto schema = make_uniq<CV2StorageSchemaEntry>(*this, create_info);
+		schemas_by_name[schema_name] = schema.get();
+		schemas.push_back(std::move(schema));
 	}
-	return true;
+	schemas_loaded = true;
+}
+
+optional_ptr<SchemaCatalogEntry> CV2StorageCatalog::FindSchema(const Identifier &schema_name) {
+	lock_guard<mutex> guard(schemas_lock);
+	auto entry = schemas_by_name.find(schema_name);
+	if (entry == schemas_by_name.end()) {
+		return nullptr;
+	}
+	return entry->second;
 }
 
 optional_ptr<SchemaCatalogEntry> CV2StorageCatalog::LookupSchema(CatalogTransaction transaction,
                                                                  const EntryLookupInfo &schema_lookup,
                                                                  OnEntryNotFound if_not_found) {
 	optional_ptr<SchemaCatalogEntry> result;
-	if (EnsureSchemas(transaction.context)) {
+	bool listed_now;
+	{
 		lock_guard<mutex> guard(schemas_lock);
-		auto entry = schemas_by_name.find(Identifier(schema_lookup.GetEntryName()));
-		if (entry != schemas_by_name.end()) {
-			result = entry->second;
+		listed_now = !schemas_loaded;
+	}
+	if (EnsureSchemas(transaction.context)) {
+		Identifier schema_name(schema_lookup.GetEntryName());
+		result = FindSchema(schema_name);
+		// The schema may have been created since the schemas were listed.
+		if (!result && !listed_now && transaction.context) {
+			ListSchemas(*transaction.context);
+			result = FindSchema(schema_name);
 		}
 	}
 	if (!result && if_not_found == OnEntryNotFound::THROW_EXCEPTION) {

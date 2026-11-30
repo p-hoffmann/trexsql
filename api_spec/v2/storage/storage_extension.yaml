@@ -9,8 +9,10 @@ module: storage extension
 # - list tables: which tables does one schema have?
 # - bind table: which table function reads one table, and with which arguments?
 #
-# Every answer is cached for as long as the database stays attached: each callback runs at most once per attached
-# database and name, and a DETACH followed by a new ATTACH starts over. A table is bound lazily, on first use: its
+# Every answer is cached for as long as the database stays attached, and a DETACH followed by a new ATTACH starts
+# over. A lookup of a schema or table that was not listed asks the list callback again, so one created remotely after
+# the listing is found; names are only ever added, and a table keeps the columns it was first bound with. A name
+# that is listed never asks again. A table is bound lazily, on first use: its
 # columns are taken from `[[storage_bind_info_add_column]]` when the callback declares them, and from binding the
 # named table function otherwise. Each scan of the table binds the function again, so its bind callback sees the
 # query's own context; the result must keep the columns the table was first bound with.
