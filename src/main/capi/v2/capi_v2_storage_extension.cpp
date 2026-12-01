@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/similar_catalog_entry.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/physical_operator.hpp"
@@ -35,6 +36,7 @@
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
 
+#include <atomic>
 #include <cmath>
 
 namespace duckdb::capiv2 {
@@ -228,6 +230,20 @@ static auto Convert(duckdb_v2_storage_delete_info_handle info) -> CV2StorageDele
 }
 static auto Convert(CV2StorageDeleteInfo *info) -> duckdb_v2_storage_delete_info_handle {
 	return reinterpret_cast<duckdb_v2_storage_delete_info_handle>(info);
+}
+
+static std::atomic<int64_t> storage_clock_offset_ns {0};
+
+std::chrono::steady_clock::time_point StorageClockNow() {
+	return std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+	                                              std::chrono::nanoseconds(storage_clock_offset_ns.load()));
+}
+
+void StorageClockAdvance(std::chrono::steady_clock::duration by) {
+	if (by <= std::chrono::steady_clock::duration::zero()) {
+		return;
+	}
+	storage_clock_offset_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(by).count();
 }
 
 template <class INFO, class CALLBACK>
@@ -926,12 +942,40 @@ public:
 		}
 		auto names = TableNames(context);
 		for (auto &table_name : *names) {
+			context.InterruptCheck();
 			optional_ptr<CatalogEntry> entry;
-			try {
-				entry = GetTable(context, table_name);
-			} catch (std::exception &) {
-				// A table that fails to bind is left out of listings; looking it up by name reports why.
-				continue;
+			bool bound = false;
+			{
+				lock_guard<mutex> guard(tables_lock);
+				auto cached = tables.find(table_name);
+				if (cached != tables.end()) {
+					entry = cached->second.get();
+					bound = true;
+				} else {
+					auto failed = failed_in_listing.find(table_name);
+					if (failed != failed_in_listing.end() &&
+					    StorageClockNow() - failed->second < STORAGE_LISTING_FAILED_BIND_RETRY_INTERVAL) {
+						continue;
+					}
+				}
+			}
+			if (!bound) {
+				try {
+					entry = GetTable(context, table_name);
+				} catch (std::exception &ex) {
+					// A cancelled remote call usually fails with an IO error; that says nothing about the table.
+					context.BlockingInterruptCheck();
+					ErrorData error(ex);
+					if (error.Type() == ExceptionType::INTERRUPT) {
+						throw;
+					}
+					// Left out of this listing either way; looking it up by name asks again and reports why.
+					if (IsBindFailure(error)) {
+						lock_guard<mutex> guard(tables_lock);
+						failed_in_listing[table_name] = StorageClockNow();
+					}
+					continue;
+				}
 			}
 			if (entry) {
 				callback(*entry);
@@ -1007,6 +1051,18 @@ public:
 	}
 
 private:
+	//! False for errors that say nothing about the table itself.
+	static bool IsBindFailure(const ErrorData &error) {
+		switch (error.Type()) {
+		case ExceptionType::OUT_OF_MEMORY:
+		case ExceptionType::FATAL:
+		case ExceptionType::INTERNAL:
+			return false;
+		default:
+			return true;
+		}
+	}
+
 	//! The listed table names, loaded on first use. A snapshot: listing again replaces it.
 	shared_ptr<const vector<Identifier>> TableNames(ClientContext &context) {
 		{
@@ -1098,6 +1154,7 @@ private:
 		}
 
 		lock_guard<mutex> guard(tables_lock);
+		failed_in_listing.erase(table_name);
 		auto entry = tables.find(table_name);
 		if (entry != tables.end()) {
 			// Another connection bound it first.
@@ -1116,6 +1173,9 @@ private:
 	identifier_set_t listed;
 	//! A null entry caches a listed table the bind callback declined.
 	identifier_map_t<unique_ptr<CV2StorageTableEntry>> tables;
+	//! When a listed table last failed to bind during a listing. Listings skip it for
+	//! STORAGE_LISTING_FAILED_BIND_RETRY_INTERVAL after that; lookups by name always bind.
+	identifier_map_t<std::chrono::steady_clock::time_point> failed_in_listing;
 };
 
 bool CV2StorageCatalog::EnsureSchemas(optional_ptr<ClientContext> context) {

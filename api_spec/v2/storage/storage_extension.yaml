@@ -12,10 +12,16 @@ module: storage extension
 # Every answer is cached for as long as the database stays attached, and a DETACH followed by a new ATTACH starts
 # over. A lookup of a schema or table that was not listed asks the list callback again, so one created remotely after
 # the listing is found; names are only ever added, and a table keeps the columns it was first bound with. A name
-# that is listed never asks again. A table is bound lazily, on first use: its
-# columns are taken from `[[storage_bind_info_add_column]]` when the callback declares them, and from binding the
-# named table function otherwise. Each scan of the table binds the function again, so its bind callback sees the
-# query's own context; the result must keep the columns the table was first bound with.
+# that is listed never asks again. A failed bind is not cached for lookups by name: a query that names the table always
+# asks the bind callback again. A table that fails to bind while tables are being listed is left out of the listings
+# of the next 5 minutes without asking the bind callback again; the first listing after that asks again, and a
+# lookup by name that binds the table, or attaching the database anew, ends the wait at once. Any ordinary bind error
+# counts, a transient one such as an unreachable remote included, which is why the wait ends on its own. Errors that
+# say nothing about the table do not count: when the query is interrupted, or the callback reports an interruption,
+# the listing fails; out-of-memory, fatal and internal errors leave the table out of that listing only. A table is
+# bound lazily, on first use: its columns are taken from `[[storage_bind_info_add_column]]` when the callback declares
+# them, and from binding the named table function otherwise. Each scan of the table binds the function again, so its
+# bind callback sees the query's own context; the result must keep the columns the table was first bound with.
 #
 # The catalog is read-only unless the extension sets optional write hooks. With `[[storage_extension_set_insert]]`,
 # INSERT hands the inserted rows to the extension; with `[[storage_extension_set_delete]]`, DELETE hands the extension

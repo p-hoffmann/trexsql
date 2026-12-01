@@ -1,8 +1,10 @@
 #include "test_capi_v2.hpp"
 
+#include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/main/connection.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <string>
 #include <vector>
@@ -35,6 +37,12 @@ struct StorObserved {
 	int catalog_data_destroyed = 0;
 	//! Created on the remote after the first listing.
 	bool late_objects = false;
+	//! Sales.Broken becomes readable.
+	bool broken_fixed = false;
+	//! The error code Sales.Broken fails with.
+	DUCKDB_V2_ERROR broken_code = DUCKDB_V2_ERROR_IO_GENERAL;
+	//! When set, Sales.Broken interrupts this connection's query before it fails, like a cancelled remote call.
+	duckdb_v2_connection_handle broken_interrupts = nullptr;
 };
 StorObserved stor_observed;
 //! The parquet file that w.files reads; the table is declined while it is empty.
@@ -49,8 +57,9 @@ void StorDestroyCatalogData(void *data) {
 	delete static_cast<std::string *>(data);
 }
 
-void StorFail(duckdb_v2_error_info_handle *err, const char *message) {
-	duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_IO_GENERAL);
+void StorFail(duckdb_v2_error_info_handle *err, const char *message,
+              DUCKDB_V2_ERROR code = DUCKDB_V2_ERROR_IO_GENERAL) {
+	duckdb_v2_error_info_set_code(*err, code);
 	auto text = Convert(message);
 	duckdb_v2_error_info_set_text(*err, &text);
 }
@@ -236,7 +245,16 @@ void StorBindTable(duckdb_v2_storage_bind_info_handle info, duckdb_v2_context_ha
 		StorSetFunction(info, "range", err);
 		StorAddBigint(info, context, 3, err);
 	} else if (qualified == "Sales.Broken") {
-		StorFail(err, "the remote table is unreadable");
+		if (!stor_observed.broken_fixed) {
+			if (stor_observed.broken_interrupts) {
+				duckdb_v2_connection_interrupt(stor_observed.broken_interrupts, nullptr);
+			}
+			StorFail(err, "the remote table is unreadable", stor_observed.broken_code);
+			return;
+		}
+		StorSetFunction(info, "repeat", err);
+		StorAddBigint(info, context, 9, err);
+		StorAddBigint(info, context, 1, err);
 	} else if (qualified == "hr.contracts" || qualified == "late.arrivals") {
 		StorSetFunction(info, "repeat", err);
 		StorAddBigint(info, context, 7, err);
@@ -362,8 +380,8 @@ std::vector<std::string> StorQueryStrings(duckdb_v2_connection_handle conn, cons
 	return out;
 }
 
-// Steps a result expected to fail and returns the error text, from execution (`rc`) or from stepping. Destroys the
-// result.
+// Steps a result expected to fail and returns the error text, from execution (`rc`) or from stepping, or
+// "<cancelled>" for an interrupted query. Destroys the result.
 std::string StorDrainError(DUCKDB_V2_ERROR rc, duckdb_v2_result_handle result, duckdb_v2_error_info_handle err) {
 	auto status = DUCKDB_V2_RESULT_STEP_STATUS_WAITING;
 	while (rc == DUCKDB_V2_ERROR_NONE) {
@@ -371,6 +389,10 @@ std::string StorDrainError(DUCKDB_V2_ERROR rc, duckdb_v2_result_handle result, d
 		rc = duckdb_v2_result_step(result, &chunk, &status, &err);
 		if (chunk) {
 			duckdb_v2_data_chunk_destroy(&chunk);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE && status == DUCKDB_V2_RESULT_STEP_STATUS_CANCELLED) {
+			duckdb_v2_result_destroy(&result);
+			return "<cancelled>";
 		}
 		if (rc != DUCKDB_V2_ERROR_NONE || status == DUCKDB_V2_RESULT_STEP_STATUS_FINISHED) {
 			break;
@@ -734,6 +756,124 @@ TEST_CASE("V2 storage extension: objects created after the listing are found", "
 	REQUIRE(StorQueryStrings(fx.conn,
 	                         "SELECT table_name FROM duckdb_tables() WHERE database_name = 'r' AND schema_name = 'hr' "
 	                         "ORDER BY 1") == std::vector<std::string> {"contracts", "people"});
+}
+
+TEST_CASE("V2 storage extension: a table that fails to bind is not retried by later listings",
+          "[capi_v2][storage_extension]") {
+	EnvFixture fx;
+	StorReset();
+	StorRegister(fx);
+	ExecSQL(fx.conn, "ATTACH 'remote-db' AS r (TYPE stor)");
+
+	auto listing = "SELECT schema_name || '.' || table_name FROM duckdb_tables() WHERE database_name = 'r' ORDER BY 1";
+	auto healthy = std::vector<std::string> {"Sales.Bad", "Sales.Items", "Sales.Orders", "hr.people"};
+	REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+	auto broken_calls = stor_observed.bind_calls["Sales.Broken"];
+	auto lateral_calls = stor_observed.bind_calls["Sales.Lateral"];
+	REQUIRE(broken_calls >= 1);
+	REQUIRE(lateral_calls >= 1);
+	auto healthy_calls = stor_observed.bind_calls;
+
+	REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+	REQUIRE(StorQueryStrings(fx.conn, "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'r' "
+	                                  "ORDER BY 1") == std::vector<std::string> {"Bad", "Items", "Orders", "people"});
+	REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls);
+	REQUIRE(stor_observed.bind_calls["Sales.Lateral"] == lateral_calls);
+	for (auto table : {"Sales.Bad", "Sales.Items", "Sales.Orders", "hr.people"}) {
+		INFO(table);
+		REQUIRE(stor_observed.bind_calls[table] == healthy_calls[table]);
+	}
+}
+
+TEST_CASE("V2 storage extension: a lookup by name retries a table that failed during a listing",
+          "[capi_v2][storage_extension]") {
+	EnvFixture fx;
+	StorReset();
+	StorRegister(fx);
+	ExecSQL(fx.conn, "ATTACH 'remote-db' AS r (TYPE stor)");
+
+	auto listing = "SELECT schema_name || '.' || table_name FROM duckdb_tables() WHERE database_name = 'r' ORDER BY 1";
+	REQUIRE(StorQueryStrings(fx.conn, listing) ==
+	        std::vector<std::string> {"Sales.Bad", "Sales.Items", "Sales.Orders", "hr.people"});
+	auto broken_calls = stor_observed.bind_calls["Sales.Broken"];
+
+	REQUIRE(StorContains(StorErrorText(fx.conn, "SELECT * FROM r.Sales.Broken"), "the remote table is unreadable"));
+	REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls + 1);
+
+	stor_observed.broken_fixed = true;
+	REQUIRE(StorQueryI64(fx.conn, "SELECT * FROM r.Sales.Broken") == std::vector<int64_t> {9});
+	REQUIRE(StorQueryStrings(fx.conn, listing) ==
+	        std::vector<std::string> {"Sales.Bad", "Sales.Broken", "Sales.Items", "Sales.Orders", "hr.people"});
+}
+
+TEST_CASE("V2 storage extension: listings retry a failed table once the retry interval has passed",
+          "[capi_v2][storage_extension]") {
+	EnvFixture fx;
+	StorReset();
+	StorRegister(fx);
+	ExecSQL(fx.conn, "ATTACH 'remote-db' AS r (TYPE stor)");
+
+	auto listing = "SELECT schema_name || '.' || table_name FROM duckdb_tables() WHERE database_name = 'r' ORDER BY 1";
+	auto healthy = std::vector<std::string> {"Sales.Bad", "Sales.Items", "Sales.Orders", "hr.people"};
+	REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+	auto broken_calls = stor_observed.bind_calls["Sales.Broken"];
+
+	auto interval = duckdb::capiv2::STORAGE_LISTING_FAILED_BIND_RETRY_INTERVAL;
+	duckdb::capiv2::StorageClockAdvance(interval / 2);
+	REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+	REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls);
+
+	duckdb::capiv2::StorageClockAdvance(interval);
+	REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+	REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls + 1);
+	// Still failing: skipped for another interval.
+	REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+	REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls + 1);
+
+	// Once readable, the first listing after the interval includes it.
+	stor_observed.broken_fixed = true;
+	duckdb::capiv2::StorageClockAdvance(interval * 2);
+	REQUIRE(StorQueryStrings(fx.conn, listing) ==
+	        std::vector<std::string> {"Sales.Bad", "Sales.Broken", "Sales.Items", "Sales.Orders", "hr.people"});
+}
+
+TEST_CASE("V2 storage extension: errors unrelated to the table are not remembered by listings",
+          "[capi_v2][storage_extension]") {
+	EnvFixture fx;
+	StorReset();
+	StorRegister(fx);
+	ExecSQL(fx.conn, "ATTACH 'remote-db' AS r (TYPE stor)");
+
+	auto listing = "SELECT schema_name || '.' || table_name FROM duckdb_tables() WHERE database_name = 'r' ORDER BY 1";
+	auto healthy = std::vector<std::string> {"Sales.Bad", "Sales.Items", "Sales.Orders", "hr.people"};
+
+	// Out of memory and internal errors leave the table out of the listing without remembering it.
+	for (auto code : {DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, DUCKDB_V2_ERROR_RUNTIME_INTERNAL}) {
+		stor_observed.broken_code = code;
+		auto broken_calls = stor_observed.bind_calls["Sales.Broken"];
+		REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+		REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+		REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls + 2);
+	}
+
+	// An interrupt reported by the callback stops the listing.
+	stor_observed.broken_code = DUCKDB_V2_ERROR_RUNTIME_INTERRUPT;
+	REQUIRE(StorContains(StorErrorText(fx.conn, listing), "the remote table is unreadable"));
+	auto broken_calls = stor_observed.bind_calls["Sales.Broken"];
+	stor_observed.broken_code = DUCKDB_V2_ERROR_IO_GENERAL;
+	REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+	REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls + 1);
+
+	// A bind that fails because the query was interrupted stops the listing and is not remembered.
+	stor_observed.broken_interrupts = fx.conn;
+	// The IO failure above is remembered; let it expire.
+	duckdb::capiv2::StorageClockAdvance(duckdb::capiv2::STORAGE_LISTING_FAILED_BIND_RETRY_INTERVAL * 2);
+	broken_calls = stor_observed.bind_calls["Sales.Broken"];
+	REQUIRE(StorErrorText(fx.conn, listing) == "<cancelled>");
+	REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls + 1);
+	stor_observed.broken_interrupts = nullptr;
+	REQUIRE(StorQueryStrings(fx.conn, listing) == healthy);
+	REQUIRE(stor_observed.bind_calls["Sales.Broken"] == broken_calls + 2);
 }
 
 TEST_CASE("V2 storage extension: the catalog is read-only", "[capi_v2][storage_extension]") {
