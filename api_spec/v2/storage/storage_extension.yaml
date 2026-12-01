@@ -1,8 +1,8 @@
 module: storage extension
 #
-# A storage extension makes `ATTACH '<path>' AS <name> (TYPE <type>)` produce a read-only catalog whose schemas and
-# tables are served by callbacks: the canonical shape of a remote-database connector. DuckDB owns the catalog, its
-# caching and its read-only enforcement; the extension only answers four questions:
+# A storage extension makes `ATTACH '<path>' AS <name> (TYPE <type>)` produce a catalog whose schemas and tables are
+# served by callbacks: the canonical shape of a remote-database connector. DuckDB owns the catalog, its caching and its
+# access checks; the extension only answers four questions:
 #
 # - attach: is this path usable, and what per-database state does it need? (`[[storage_attach_info_set_catalog_data]]`)
 # - list schemas: which schemas does the database have?
@@ -12,12 +12,22 @@ module: storage extension
 # Every answer is cached for as long as the database stays attached, and a DETACH followed by a new ATTACH starts
 # over. A lookup of a schema or table that was not listed asks the list callback again, so one created remotely after
 # the listing is found; names are only ever added, and a table keeps the columns it was first bound with. A name
-# that is listed never asks again. A table is bound lazily, on first use: its
-# columns are taken from `[[storage_bind_info_add_column]]` when the callback declares them, and from binding the
-# named table function otherwise. Each scan of the table binds the function again, so its bind callback sees the
-# query's own context; the result must keep the columns the table was first bound with.
+# that is listed never asks again. A failed bind is not cached for lookups by name: a query that names the table always
+# asks the bind callback again. A table that fails to bind while tables are being listed is left out of the listings
+# of the next 5 minutes without asking the bind callback again; the first listing after that asks again, and a
+# lookup by name that binds the table, or attaching the database anew, ends the wait at once. Any ordinary bind error
+# counts, a transient one such as an unreachable remote included, which is why the wait ends on its own. Errors that
+# say nothing about the table do not count: when the query is interrupted, or the callback reports an interruption,
+# the listing fails; out-of-memory, fatal and internal errors leave the table out of that listing only. A table is
+# bound lazily, on first use: its columns are taken from `[[storage_bind_info_add_column]]` when the callback declares
+# them, and from binding the named table function otherwise. Each scan of the table binds the function again, so its
+# bind callback sees the query's own context; the result must keep the columns the table was first bound with.
 #
-# The catalog is read-only: CREATE, DROP, ALTER, INSERT, UPDATE and DELETE against it fail.
+# The catalog is read-only unless the extension sets optional write hooks. With `[[storage_extension_set_insert]]`,
+# INSERT hands the inserted rows to the extension; with `[[storage_extension_set_delete]]`, DELETE hands the extension
+# its WHERE clause, rendered as SQL. A database attached with `(READ_ONLY)` still rejects both. CREATE, DROP, ALTER,
+# UPDATE and MERGE against the catalog fail, and so do INSERT and DELETE statements with a RETURNING clause and
+# INSERT statements with an ON CONFLICT clause.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -44,6 +54,16 @@ handles:
     description: |
       A borrowed opaque handle passed to the bind-table callback, through which it names the table function that
       reads the table. Valid only for the duration of the callback.
+
+  storage_insert_info:
+    description: |
+      A borrowed opaque handle to the INSERT statement being served, passed to the insert callbacks. The same handle
+      is passed to every callback of one statement, but each is valid only for the duration of its callback.
+
+  storage_delete_info:
+    description: |
+      A borrowed opaque handle to the DELETE statement being served, passed to the delete callback. Valid only for the
+      duration of the callback.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
@@ -102,6 +122,82 @@ callbacks:
         description: Borrowed error info handle to use to report errors that occur during the callback.
     return_type: void
 
+  storage_insert_begin_callback:
+    description: |
+      Starts serving one INSERT statement, before any row is appended. Open a remote statement or transaction here
+      and keep it with `[[storage_insert_info_set_state]]`. Report an error through `err` to fail the INSERT; the
+      append and finish callbacks are then not invoked.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: Borrowed handle to the INSERT being served.
+      context:
+        type: context
+        description: Borrowed handle to the context of the INSERT statement.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  storage_insert_append_callback:
+    description: |
+      Receives the next rows of the INSERT. The chunk holds one vector per column of the table, in table column order
+      and with the table's column types, whatever column list the statement named: omitted columns carry their
+      default, NULL when the table declares none. Invoked from one thread at a time, once or more per statement.
+      The callback may flatten the chunk's vectors in place and must not otherwise modify the chunk.
+      Report an error through `err` to fail the INSERT; the finish callback is then not invoked.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: Borrowed handle to the INSERT being served.
+      chunk:
+        type: data_chunk
+        description: Borrowed chunk of rows to insert. Valid only for the duration of the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the INSERT statement.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  storage_insert_finish_callback:
+    description: |
+      Completes one INSERT statement after its last chunk was appended; only invoked when the begin callback and
+      every append succeeded. Commit or flush remote work here. Report an error through `err` to fail the INSERT.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: Borrowed handle to the INSERT being served.
+      context:
+        type: context
+        description: Borrowed handle to the context of the INSERT statement.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  storage_delete_callback:
+    description: |
+      Serves one DELETE statement: delete the rows matching `[[storage_delete_info_get_predicate]]` from the remote
+      table and report how many with `[[storage_delete_info_set_row_count]]`. Invoked once per execution of the
+      statement. Report an error through `err` to fail the DELETE.
+    parameters:
+      info:
+        type: storage_delete_info
+        description: Borrowed handle to the DELETE being served.
+      context:
+        type: context
+        description: Borrowed handle to the context of the DELETE statement.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Functions
 #-----------------------------------------------------------------------------------------------------------------------
@@ -117,9 +213,9 @@ functions:
 
       Configure it with `[[storage_extension_set_attach]]`, `[[storage_extension_set_list_schemas]]`,
       `[[storage_extension_set_list_tables]]` and `[[storage_extension_set_bind_table]]`, all four of which are
-      required, then register it. The caller owns the returned handle and must destroy it with
-      `[[storage_extension_destroy]]`, also after registration. It can only be registered on the database the factory
-      belongs to.
+      required, and optionally with `[[storage_extension_set_insert]]` and `[[storage_extension_set_delete]]`, then
+      register it. The caller owns the returned handle and must destroy it with `[[storage_extension_destroy]]`, also
+      after registration. It can only be registered on the database the factory belongs to.
     role: constructor
     belongs_to: storage_extension
     parameters:
@@ -657,6 +753,398 @@ functions:
       type:
         type: logical_type
         description: The column type. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Callback Functions: Insert
+  #---------------------------------------------------------------------------------------------------------------------
+  storage_extension_set_insert:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: |
+      Makes the tables of the storage extension accept INSERT. Optional: without it, INSERT fails as read-only. For
+      every INSERT statement, `begin` is invoked once, then `append` once per chunk of rows, then `finish` once after
+      the last chunk, all with the same `[[storage_insert_info]]` handle. `COPY <table> FROM ...` into such a table
+      goes through the same callbacks. A failing callback fails the statement and no further callback of it is
+      invoked. The statement reports the number of rows appended. The engine keeps no copy of the rows and does not
+      undo what the callbacks wrote when the statement or its transaction fails or rolls back. All three callbacks are
+      required.
+    parameters:
+      storage:
+        type: storage_extension
+        description: The storage extension.
+      begin:
+        type: storage_insert_begin_callback
+        description: The callback invoked once per INSERT statement, before any row.
+      append:
+        type: storage_insert_append_callback
+        description: The callback invoked once per chunk of rows.
+      finish:
+        type: storage_insert_finish_callback
+        description: The callback invoked once per INSERT statement, after the last chunk.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_get_user_data:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the user data set via `[[storage_extension_set_user_data]]`.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_get_catalog_data:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the per-database state set via `[[storage_attach_info_set_catalog_data]]`.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_get_schema_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the schema of the table being inserted into, with the casing the list-schemas callback reported.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      schema:
+        type: identifier
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives a borrowed view of the schema name. Valid for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_get_table_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the name of the table being inserted into, with the casing the list-tables callback reported.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      table:
+        type: identifier
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives a borrowed view of the table name. Valid for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_get_column_count:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the number of columns of the table, which is the number of vectors of every appended chunk.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of columns.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_get_column_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: |
+      Retrieves the name of the table column at the given index, in table column order. An out-of-range index results
+      in an error.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      index:
+        type: idx
+        description: The index of the column, below `[[storage_insert_info_get_column_count]]`.
+      name:
+        type: identifier
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives a borrowed view of the column name. Valid for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_get_column_type:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: |
+      Retrieves the type of the table column at the given index, which is the type of the matching vector of every
+      appended chunk. An out-of-range index results in an error.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      index:
+        type: idx
+        description: The index of the column, below `[[storage_insert_info_get_column_count]]`.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the column type. Owned by the caller; destroy via `[[logical_type_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_set_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: |
+      Stores per-statement state, retrievable from the later callbacks of the same INSERT statement with
+      `[[storage_insert_info_get_state]]`. The opaque handle bundles the pointer with an optional destructor, which
+      the engine invokes exactly once: after the finish callback returns or, when the statement fails or is
+      interrupted, before the failed execution reports its error, also for a prepared statement that stays alive.
+      Setting the state again destroys the previous one.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      state:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_insert_info_get_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the per-statement state set via `[[storage_insert_info_set_state]]`.
+    parameters:
+      info:
+        type: storage_insert_info
+        description: The info handle.
+      state:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Callback Functions: Delete
+  #---------------------------------------------------------------------------------------------------------------------
+  storage_extension_set_delete:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: |
+      Makes the tables of the storage extension accept DELETE. Optional: without it, DELETE fails as read-only. The
+      engine does not read the rows to delete: it renders the statement's WHERE clause as SQL (see
+      `[[storage_delete_info_get_predicate]]`) and invokes `callback` once per execution of the statement, which
+      reports the number of rows deleted. A DELETE whose WHERE clause cannot be rendered fails before the callback is
+      invoked, and so do DELETE statements with a USING or a RETURNING clause; one whose WHERE clause can never be
+      true deletes nothing without invoking it. The engine does not undo what the
+      callback deleted when the statement's transaction rolls back.
+    parameters:
+      storage:
+        type: storage_extension
+        description: The storage extension.
+      callback:
+        type: storage_delete_callback
+        description: The callback invoked once per execution of a DELETE statement.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_delete_info_get_user_data:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the user data set via `[[storage_extension_set_user_data]]`.
+    parameters:
+      info:
+        type: storage_delete_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_delete_info_get_catalog_data:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the per-database state set via `[[storage_attach_info_set_catalog_data]]`.
+    parameters:
+      info:
+        type: storage_delete_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_delete_info_get_schema_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the schema of the table being deleted from, with the casing the list-schemas callback reported.
+    parameters:
+      info:
+        type: storage_delete_info
+        description: The info handle.
+      schema:
+        type: identifier
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives a borrowed view of the schema name. Valid for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_delete_info_get_table_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: Retrieves the name of the table being deleted from, with the casing the list-tables callback reported.
+    parameters:
+      info:
+        type: storage_delete_info
+        description: The info handle.
+      table:
+        type: identifier
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives a borrowed view of the table name. Valid for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_delete_info_get_predicate:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: |
+      Retrieves the WHERE clause of the DELETE as SQL over the table's columns, without the `WHERE` keyword. An empty
+      string means that every row is to be deleted. The clause is rendered from the condition as written, before any
+      optimization, so the scan's filter pushdown and statistics never change it. Parameters of a prepared statement
+      arrive as the literals of the execution. Constant operands arrive evaluated. A top-level `AND` term that is
+      constant is evaluated too: one that is always true is left out, and one that is never true makes the DELETE
+      delete nothing without invoking the delete callback. `BETWEEN` arrives as two comparisons and `NOT IN` as
+      `NOT` around `IN`. Casts are left out where they only widen a numeric column or constant, whether the statement
+      wrote them or the engine added them, so the remote compares the values with its own column types.
+
+      The clause follows this grammar, with single spaces exactly as shown:
+
+      - `predicate := "" | condition`
+      - `condition := "(" condition " AND " condition { " AND " condition } ")"`
+      - `condition := "(" condition " OR " condition { " OR " condition } ")"`
+      - `condition := "(NOT " condition ")"`
+      - `condition := "(" operand " " comparison " " operand ")"`
+      - `condition := "(" operand " IS NULL)" | "(" operand " IS NOT NULL)"`
+      - `condition := "(" operand " IN (" operand { ", " operand } "))"`
+      - `condition := "(" column " = TRUE)"`, for a BOOLEAN column used as the condition
+      - `comparison := "=" | "<>" | "<" | "<=" | ">" | ">="`
+      - `operand := column | literal`
+      - `column`: a column name of the table exactly as declared, in double quotes, with every `"` doubled
+      - `literal`: `NULL`, `TRUE` or `FALSE`; an integer such as `-42`; a decimal such as `12.50`; or a string in
+        single quotes with every `'` doubled, such as `'O''Brien'`. A FLOAT or DOUBLE constant arrives as an integer
+        when its value is finite, a whole number and at most 2^53 in magnitude, so `= 5.0` against a DOUBLE column
+        arrives as `= 5`; any other FLOAT or DOUBLE constant fails the DELETE before the delete callback is invoked
+
+      For example, `WHERE a BETWEEN 1 AND 5 AND name <> 'O''Brien'` arrives as
+      `(("a" >= 1) AND ("a" <= 5) AND ("name" <> 'O''Brien'))`. The remote evaluates the clause with its own
+      semantics, so its collation, string ordering and handling of NaN decide which rows match. A condition the
+      grammar cannot express, such as a function call on a column, a subquery, a constant of another type or any
+      other cast, fails the DELETE before the delete callback is invoked. Strings and names never contain a NUL
+      character: a DELETE that would need one fails the same way.
+    parameters:
+      info:
+        type: storage_delete_info
+        description: The info handle.
+      predicate:
+        type: str
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives a borrowed view of the predicate. Valid for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  storage_delete_info_set_row_count:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-01" ]
+    description: |
+      Reports the number of rows the remote deleted, which the DELETE returns. Defaults to 0. A count above the
+      largest BIGINT results in an error and leaves the reported count unchanged.
+    parameters:
+      info:
+        type: storage_delete_info
+        description: The info handle.
+      count:
+        type: idx
+        description: The number of rows deleted.
       err:
         type: error_info
         indirection: 1

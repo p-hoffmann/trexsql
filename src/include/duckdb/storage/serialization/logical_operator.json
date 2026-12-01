@@ -877,6 +877,11 @@
         "id": 204,
         "name": "return_columns",
         "type": "vector<idx_t>"
+      },
+      {
+        "id": 205,
+        "name": "pushdown_condition",
+        "type": "Expression*"
       }
     ],
     "constructor": [

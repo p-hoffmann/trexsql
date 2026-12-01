@@ -1563,6 +1563,45 @@ typedef struct {
 	(duckdb_v2_storage_list_info_handle info, duckdb_v2_identifier_t *schema, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_storage_list_info_get_user_data)
 	(duckdb_v2_storage_list_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_delete_info_get_catalog_data)
+	(duckdb_v2_storage_delete_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_delete_info_get_predicate)
+	(duckdb_v2_storage_delete_info_handle info, duckdb_v2_str *predicate, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_delete_info_get_schema_name)
+	(duckdb_v2_storage_delete_info_handle info, duckdb_v2_identifier_t *schema, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_delete_info_get_table_name)
+	(duckdb_v2_storage_delete_info_handle info, duckdb_v2_identifier_t *table, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_delete_info_get_user_data)
+	(duckdb_v2_storage_delete_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_delete_info_set_row_count)
+	(duckdb_v2_storage_delete_info_handle info, idx_t count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_extension_set_delete)
+	(duckdb_v2_storage_extension_handle storage, duckdb_v2_storage_delete_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_extension_set_insert)
+	(duckdb_v2_storage_extension_handle storage, duckdb_v2_storage_insert_begin_callback_fn begin,
+	 duckdb_v2_storage_insert_append_callback_fn append, duckdb_v2_storage_insert_finish_callback_fn finish,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_get_catalog_data)
+	(duckdb_v2_storage_insert_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_get_column_count)
+	(duckdb_v2_storage_insert_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_get_column_name)
+	(duckdb_v2_storage_insert_info_handle info, idx_t index, duckdb_v2_identifier_t *name,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_get_column_type)
+	(duckdb_v2_storage_insert_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_get_schema_name)
+	(duckdb_v2_storage_insert_info_handle info, duckdb_v2_identifier_t *schema, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_get_state)
+	(duckdb_v2_storage_insert_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_get_table_name)
+	(duckdb_v2_storage_insert_info_handle info, duckdb_v2_identifier_t *table, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_get_user_data)
+	(duckdb_v2_storage_insert_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_set_state)
+	(duckdb_v2_storage_insert_info_handle info, duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -3598,6 +3637,57 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_storage_list_info_get_user_data duckdb_ext_api.duckdb_v2_storage_list_info_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_delete_info_get_catalog_data duckdb_ext_api.duckdb_v2_storage_delete_info_get_catalog_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_delete_info_get_predicate duckdb_ext_api.duckdb_v2_storage_delete_info_get_predicate
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_delete_info_get_schema_name duckdb_ext_api.duckdb_v2_storage_delete_info_get_schema_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_delete_info_get_table_name duckdb_ext_api.duckdb_v2_storage_delete_info_get_table_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_delete_info_get_user_data duckdb_ext_api.duckdb_v2_storage_delete_info_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_delete_info_set_row_count duckdb_ext_api.duckdb_v2_storage_delete_info_set_row_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_extension_set_delete duckdb_ext_api.duckdb_v2_storage_extension_set_delete
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_extension_set_insert duckdb_ext_api.duckdb_v2_storage_extension_set_insert
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_get_catalog_data duckdb_ext_api.duckdb_v2_storage_insert_info_get_catalog_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_get_column_count duckdb_ext_api.duckdb_v2_storage_insert_info_get_column_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_get_column_name duckdb_ext_api.duckdb_v2_storage_insert_info_get_column_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_get_column_type duckdb_ext_api.duckdb_v2_storage_insert_info_get_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_get_schema_name duckdb_ext_api.duckdb_v2_storage_insert_info_get_schema_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_get_state duckdb_ext_api.duckdb_v2_storage_insert_info_get_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_get_table_name duckdb_ext_api.duckdb_v2_storage_insert_info_get_table_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_get_user_data duckdb_ext_api.duckdb_v2_storage_insert_info_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_storage_insert_info_set_state duckdb_ext_api.duckdb_v2_storage_insert_info_set_state
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

@@ -1,6 +1,10 @@
 #include "duckdb/parser/statement/delete_statement.hpp"
 #include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression_binder/where_binder.hpp"
 #include "duckdb/planner/expression_binder/returning_binder.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
@@ -11,6 +15,29 @@
 #include "duckdb/storage/data_table.hpp"
 
 namespace duckdb {
+
+//! A copy of `condition` whose references to the columns of `get` become references to the table's logical columns.
+static unique_ptr<Expression> BindPushdownCondition(const Expression &condition, const LogicalGet &get) {
+	auto result = condition.Copy();
+	auto &column_ids = get.GetColumnIds();
+	std::function<void(unique_ptr<Expression> &)> bind = [&](unique_ptr<Expression> &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &column_ref = expr->Cast<BoundColumnRefExpression>();
+			auto &binding = column_ref.Binding();
+			if (column_ref.Depth() == 0 && binding.table_index == get.table_index &&
+			    binding.column_index.GetIndex() < column_ids.size()) {
+				auto &column_id = column_ids[binding.column_index.GetIndex()];
+				if (!column_id.IsVirtualColumn() && !column_id.HasChildren()) {
+					expr = make_uniq<BoundReferenceExpression>(expr->GetReturnType(), column_id.GetPrimaryIndex());
+				}
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*expr, bind);
+	};
+	bind(result);
+	return result;
+}
 
 BoundStatement Binder::Bind(DeleteStatement &stmt) {
 	return Bind(*stmt.node);
@@ -25,6 +52,15 @@ BoundStatement Binder::BindNode(DeleteQueryNode &node) {
 	}
 	auto &get = root->Cast<LogicalGet>();
 	auto table_ptr = get.GetTable();
+	// A catalog may scan its tables through a function that cannot report the table it reads.
+	auto scan_reports_table = table_ptr != nullptr;
+	if (!scan_reports_table) {
+		auto &unreported = global_binder_state->unreported_scan_tables;
+		auto entry = unreported.find(get.table_index);
+		if (entry != unreported.end()) {
+			table_ptr = &entry->second.get();
+		}
+	}
 	if (!table_ptr) {
 		throw BinderException("Can only delete from base table");
 	}
@@ -59,11 +95,20 @@ BoundStatement Binder::BindNode(DeleteQueryNode &node) {
 		}
 	}
 
+	auto push_condition_down = !scan_reports_table && node.using_clauses.empty();
+	unique_ptr<Expression> pushdown_condition;
+	if (push_condition_down && !node.condition) {
+		pushdown_condition = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+	}
+
 	// project any additional columns required for the condition
 	unique_ptr<Expression> condition;
 	if (node.condition) {
 		WhereBinder binder(*this, context);
 		condition = binder.Bind(node.condition);
+		if (push_condition_down && !condition->HasSubquery()) {
+			pushdown_condition = BindPushdownCondition(*condition, get);
+		}
 
 		PlanSubqueries(condition, root);
 		auto filter = make_uniq<LogicalFilter>(std::move(condition));
@@ -72,6 +117,7 @@ BoundStatement Binder::BindNode(DeleteQueryNode &node) {
 	}
 	// create the delete node
 	auto del = make_uniq<LogicalDelete>(table, GenerateTableIndex());
+	del->pushdown_condition = std::move(pushdown_condition);
 	del->bound_constraints = BindConstraints(table);
 
 	auto is_duck_table = table.IsDuckTable();

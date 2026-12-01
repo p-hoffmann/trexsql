@@ -4,23 +4,40 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/similar_catalog_entry.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
+
+#include <atomic>
+#include <cmath>
 
 namespace duckdb::capiv2 {
 
@@ -33,10 +50,23 @@ struct CV2StorageCallbacks {
 	duckdb_v2_storage_list_callback_fn list_schemas = nullptr;
 	duckdb_v2_storage_list_callback_fn list_tables = nullptr;
 	duckdb_v2_storage_bind_callback_fn bind_table = nullptr;
+	//! Set together or not at all.
+	duckdb_v2_storage_insert_begin_callback_fn insert_begin = nullptr;
+	duckdb_v2_storage_insert_append_callback_fn insert_append = nullptr;
+	duckdb_v2_storage_insert_finish_callback_fn insert_finish = nullptr;
+	duckdb_v2_storage_delete_callback_fn delete_rows = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *UserData() const {
 		return user_data ? user_data->GetData() : nullptr;
+	}
+
+	bool CanInsert() const {
+		return insert_begin != nullptr;
+	}
+
+	bool CanDelete() const {
+		return delete_rows != nullptr;
 	}
 };
 
@@ -94,6 +124,83 @@ public:
 	}
 };
 
+//! The state an extension keeps for one INSERT statement. Shared with the query, which releases it when it ends, so
+//! the release does not wait for the physical plan that owns the sink state to be destroyed.
+struct CV2StorageInsertState {
+	unique_ptr<CV2UserData> data;
+};
+
+class CV2StorageInsertQueryState final : public ClientContextState {
+public:
+	static constexpr const char *KEY = "capi_v2_storage_insert";
+
+	void Track(shared_ptr<CV2StorageInsertState> state) {
+		lock_guard<mutex> guard(lock);
+		states.push_back(std::move(state));
+	}
+
+	//! Runs after the query's tasks were cancelled, so no insert callback is running.
+	void QueryEnd(ClientContext &context) override {
+		vector<shared_ptr<CV2StorageInsertState>> ended;
+		{
+			lock_guard<mutex> guard(lock);
+			std::swap(ended, states);
+		}
+		for (auto &state : ended) {
+			state->data.reset();
+		}
+	}
+
+private:
+	mutex lock;
+	vector<shared_ptr<CV2StorageInsertState>> states;
+};
+
+//! One INSERT statement, shared by all of its callbacks.
+class CV2StorageInsertInfo {
+public:
+	shared_ptr<CV2StorageCallbacks> callbacks;
+	void *catalog_data;
+	Identifier schema;
+	Identifier table;
+	vector<Identifier> column_names;
+	vector<LogicalType> column_types;
+
+	shared_ptr<CV2StorageInsertState> state = make_shared_ptr<CV2StorageInsertState>();
+
+	CV2StorageInsertInfo(shared_ptr<CV2StorageCallbacks> callbacks, void *catalog_data, Identifier schema,
+	                     Identifier table)
+	    : callbacks(std::move(callbacks)), catalog_data(catalog_data), schema(std::move(schema)),
+	      table(std::move(table)) {
+	}
+
+	idx_t CheckColumnIndex(idx_t index) const {
+		if (index >= column_types.size()) {
+			throw InvalidInputException("Column index %llu is out of range: the table has %llu columns.", index,
+			                            column_types.size());
+		}
+		return index;
+	}
+};
+
+//! One execution of a DELETE statement.
+class CV2StorageDeleteInfo {
+public:
+	shared_ptr<CV2StorageCallbacks> callbacks;
+	void *catalog_data;
+	Identifier schema;
+	Identifier table;
+	string predicate;
+
+	idx_t out_row_count = 0;
+
+	CV2StorageDeleteInfo(shared_ptr<CV2StorageCallbacks> callbacks, void *catalog_data, Identifier schema,
+	                     Identifier table, string predicate)
+	    : callbacks(std::move(callbacks)), catalog_data(catalog_data), schema(std::move(schema)),
+	      table(std::move(table)), predicate(std::move(predicate)) {
+	}
+};
+
 static auto Convert(duckdb_v2_storage_attach_info_handle info) -> CV2StorageAttachInfo * {
 	return reinterpret_cast<CV2StorageAttachInfo *>(info);
 }
@@ -111,6 +218,32 @@ static auto Convert(duckdb_v2_storage_bind_info_handle info) -> CV2StorageBindIn
 }
 static auto Convert(CV2StorageBindInfo *info) -> duckdb_v2_storage_bind_info_handle {
 	return reinterpret_cast<duckdb_v2_storage_bind_info_handle>(info);
+}
+static auto Convert(duckdb_v2_storage_insert_info_handle info) -> CV2StorageInsertInfo * {
+	return reinterpret_cast<CV2StorageInsertInfo *>(info);
+}
+static auto Convert(CV2StorageInsertInfo *info) -> duckdb_v2_storage_insert_info_handle {
+	return reinterpret_cast<duckdb_v2_storage_insert_info_handle>(info);
+}
+static auto Convert(duckdb_v2_storage_delete_info_handle info) -> CV2StorageDeleteInfo * {
+	return reinterpret_cast<CV2StorageDeleteInfo *>(info);
+}
+static auto Convert(CV2StorageDeleteInfo *info) -> duckdb_v2_storage_delete_info_handle {
+	return reinterpret_cast<duckdb_v2_storage_delete_info_handle>(info);
+}
+
+static std::atomic<int64_t> storage_clock_offset_ns {0};
+
+std::chrono::steady_clock::time_point StorageClockNow() {
+	return std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+	                                              std::chrono::nanoseconds(storage_clock_offset_ns.load()));
+}
+
+void StorageClockAdvance(std::chrono::steady_clock::duration by) {
+	if (by <= std::chrono::steady_clock::duration::zero()) {
+		return;
+	}
+	storage_clock_offset_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(by).count();
 }
 
 template <class INFO, class CALLBACK>
@@ -265,6 +398,398 @@ private:
 	transaction_t pending_query = 0;
 };
 
+//----------------------------------------------------------------------------------------------------------------------
+// INSERT
+//----------------------------------------------------------------------------------------------------------------------
+
+class CV2StorageInsertGlobalState final : public GlobalSinkState {
+public:
+	explicit CV2StorageInsertGlobalState(CV2StorageInsertInfo info) : info(std::move(info)) {
+	}
+
+	CV2StorageInsertInfo info;
+	idx_t inserted_count = 0;
+};
+
+//! Hands the rows of one INSERT to the extension: begin when execution starts, append per chunk, finish once all rows
+//! were appended. The input arrives in table column order, with the table's column types.
+class CV2StorageInsert final : public PhysicalOperator {
+public:
+	CV2StorageInsert(PhysicalPlan &physical_plan, vector<LogicalType> types, TableCatalogEntry &table,
+	                 shared_ptr<CV2StorageCallbacks> callbacks, void *catalog_data, idx_t estimated_cardinality)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types), estimated_cardinality),
+	      table(table), callbacks(std::move(callbacks)), catalog_data(catalog_data) {
+	}
+
+	string GetName() const override {
+		return "STORAGE_EXTENSION_INSERT";
+	}
+
+	InsertionOrderPreservingMap<string> ParamsToString() const override {
+		InsertionOrderPreservingMap<string> result;
+		result["Table"] = table.name.GetIdentifierName();
+		return result;
+	}
+
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
+		CV2StorageInsertInfo info(callbacks, catalog_data, table.ParentSchema().name, table.name);
+		for (auto &column : table.GetColumns().Physical()) {
+			info.column_names.push_back(column.Name());
+			info.column_types.push_back(column.Type());
+		}
+		context.registered_state->GetOrCreate<CV2StorageInsertQueryState>(CV2StorageInsertQueryState::KEY)
+		    ->Track(info.state);
+		auto result = make_uniq<CV2StorageInsertGlobalState>(std::move(info));
+		InvokeStorageCallback(callbacks->insert_begin, result->info, context);
+		return std::move(result);
+	}
+
+	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
+		auto &gstate = input.global_state.Cast<CV2StorageInsertGlobalState>();
+		CV2ErrorInfo err = {};
+		auto err_ptr = Convert(&err);
+		CV2CallbackContext callback_context(context.client);
+		auto row_count = chunk.size();
+		callbacks->insert_append(Convert(&gstate.info), Convert(&chunk), Convert(&callback_context), &err_ptr);
+		if (err.HasError()) {
+			err.ThrowAsException();
+		}
+		gstate.inserted_count += row_count;
+		return SinkResultType::NEED_MORE_INPUT;
+	}
+
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override {
+		auto &gstate = input.global_state.Cast<CV2StorageInsertGlobalState>();
+		InvokeStorageCallback(callbacks->insert_finish, gstate.info, context);
+		gstate.info.state->data.reset();
+		return SinkFinalizeType::READY;
+	}
+
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
+	                                 OperatorSourceInput &input) const override {
+		auto &gstate = sink_state->Cast<CV2StorageInsertGlobalState>();
+		chunk.SetCardinality(1);
+		chunk.SetValue(0, 0, Value::BIGINT(NumericCast<int64_t>(gstate.inserted_count)));
+		return SourceResultType::FINISHED;
+	}
+
+	bool IsSource() const override {
+		return true;
+	}
+
+	bool IsSink() const override {
+		return true;
+	}
+
+	bool ParallelSink() const override {
+		return false;
+	}
+
+private:
+	TableCatalogEntry &table;
+	shared_ptr<CV2StorageCallbacks> callbacks;
+	void *catalog_data;
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// DELETE
+//----------------------------------------------------------------------------------------------------------------------
+
+//! True when casting `source` to `target` keeps every value, so the remote may compare without the cast.
+static bool IsNumericWidening(const LogicalType &source, const LogicalType &target) {
+	if (source.IsIntegral() && target.IsIntegral()) {
+		auto source_size = GetTypeIdSize(source.InternalType());
+		auto target_size = GetTypeIdSize(target.InternalType());
+		if (source.IsSigned() == target.IsSigned()) {
+			return target_size >= source_size;
+		}
+		return source.IsUnsigned() && target_size > source_size;
+	}
+	if (target.id() != LogicalTypeId::DECIMAL || !(source.IsIntegral() || source.id() == LogicalTypeId::DECIMAL)) {
+		return false;
+	}
+	uint8_t source_width, source_scale, target_width, target_scale;
+	if (!source.GetDecimalProperties(source_width, source_scale) ||
+	    !target.GetDecimalProperties(target_width, target_scale)) {
+		return false;
+	}
+	return target_scale >= source_scale && target_width - target_scale >= source_width - source_scale;
+}
+
+[[noreturn]] static void ThrowDeleteUnsupported(const TableCatalogEntry &table) {
+	throw NotImplementedException("DELETE on \"%s\" supports only a WHERE clause of comparisons, IN lists and IS [NOT] "
+	                              "NULL on the table's own columns, combined with AND, OR and NOT",
+	                              table.name.GetIdentifierName());
+}
+
+//! Renders the WHERE condition of a DELETE (LogicalDelete::pushdown_condition) as SQL over the table's columns,
+//! following the grammar documented for duckdb_v2_storage_delete_info_get_predicate. Throws when a part of it cannot
+//! be rendered.
+class CV2DeletePredicate {
+public:
+	CV2DeletePredicate(ClientContext &context, const TableCatalogEntry &table) : context(context), table(table) {
+	}
+
+	//! False when the condition can never be true, so no row is to be deleted. `predicate` is empty when every row is.
+	bool Render(const Expression &condition, string &predicate) const {
+		vector<reference<const Expression>> conjuncts;
+		Flatten(condition, ExpressionType::CONJUNCTION_AND, conjuncts);
+		vector<string> parts;
+		for (auto &conjunct : conjuncts) {
+			if (conjunct.get().IsFoldable()) {
+				// The row passes the WHERE only if every conjunct is true.
+				auto value = Evaluate(conjunct);
+				if (value.IsNull() || !BooleanValue::Get(value)) {
+					return false;
+				}
+				continue;
+			}
+			parts.push_back(Condition(conjunct));
+		}
+		if (parts.size() == 1) {
+			predicate = std::move(parts[0]);
+		} else if (!parts.empty()) {
+			predicate = "(" + StringUtil::Join(parts, " AND ") + ")";
+		}
+		return true;
+	}
+
+private:
+	[[noreturn]] void Unsupported() const {
+		ThrowDeleteUnsupported(table);
+	}
+
+	static void Flatten(const Expression &expr, ExpressionType type, vector<reference<const Expression>> &result) {
+		if (expr.GetExpressionType() != type) {
+			result.push_back(expr);
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { Flatten(child, type, result); });
+	}
+
+	static vector<reference<const Expression>> Children(const Expression &expr) {
+		vector<reference<const Expression>> result;
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { result.push_back(child); });
+		return result;
+	}
+
+	Value Evaluate(const Expression &expr) const {
+		return ExpressionExecutor::EvaluateScalar(context, expr);
+	}
+
+	string Condition(const Expression &expr) const {
+		auto type = expr.GetExpressionType();
+		switch (type) {
+		case ExpressionType::CONJUNCTION_AND:
+		case ExpressionType::CONJUNCTION_OR: {
+			vector<reference<const Expression>> children;
+			Flatten(expr, type, children);
+			vector<string> parts;
+			for (auto &child : children) {
+				parts.push_back(Condition(child));
+			}
+			return "(" + StringUtil::Join(parts, type == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ") + ")";
+		}
+		case ExpressionType::OPERATOR_NOT: {
+			auto children = Children(expr);
+			if (children.size() != 1) {
+				Unsupported();
+			}
+			return "(NOT " + Condition(children[0]) + ")";
+		}
+		case ExpressionType::OPERATOR_IS_NULL:
+		case ExpressionType::OPERATOR_IS_NOT_NULL: {
+			auto children = Children(expr);
+			if (children.size() != 1) {
+				Unsupported();
+			}
+			auto suffix = type == ExpressionType::OPERATOR_IS_NULL ? " IS NULL)" : " IS NOT NULL)";
+			return "(" + Operand(children[0]) + suffix;
+		}
+		case ExpressionType::COMPARE_IN: {
+			auto children = Children(expr);
+			if (children.size() < 2) {
+				Unsupported();
+			}
+			vector<string> values;
+			for (idx_t i = 1; i < children.size(); i++) {
+				values.push_back(Operand(children[i]));
+			}
+			return "(" + Operand(children[0]) + " IN (" + StringUtil::Join(values, ", ") + "))";
+		}
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_NOTEQUAL:
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO: {
+			if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+				Unsupported();
+			}
+			auto &comparison = expr.Cast<BoundFunctionExpression>();
+			return Comparison(BoundComparisonExpression::Left(comparison), type,
+			                  BoundComparisonExpression::Right(comparison));
+		}
+		case ExpressionType::COMPARE_BETWEEN: {
+			if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+				Unsupported();
+			}
+			auto &between = expr.Cast<BoundFunctionExpression>();
+			if (!BoundBetweenExpression::HasValidBindData(between)) {
+				Unsupported();
+			}
+			auto &input = BoundBetweenExpression::Input(between);
+			return "(" +
+			       Comparison(input, BoundBetweenExpression::LowerComparisonType(between),
+			                  BoundBetweenExpression::LowerBound(between)) +
+			       " AND " +
+			       Comparison(input, BoundBetweenExpression::UpperComparisonType(between),
+			                  BoundBetweenExpression::UpperBound(between)) +
+			       ")";
+		}
+		case ExpressionType::BOUND_REF:
+			if (expr.GetReturnType().id() == LogicalTypeId::BOOLEAN) {
+				return "(" + Operand(expr) + " = TRUE)";
+			}
+			Unsupported();
+		default:
+			Unsupported();
+		}
+	}
+
+	string Comparison(const Expression &left, ExpressionType type, const Expression &right) const {
+		string op;
+		switch (type) {
+		case ExpressionType::COMPARE_EQUAL:
+			op = "=";
+			break;
+		case ExpressionType::COMPARE_NOTEQUAL:
+			op = "<>";
+			break;
+		case ExpressionType::COMPARE_LESSTHAN:
+			op = "<";
+			break;
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			op = "<=";
+			break;
+		case ExpressionType::COMPARE_GREATERTHAN:
+			op = ">";
+			break;
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			op = ">=";
+			break;
+		default:
+			Unsupported();
+		}
+		return "(" + Operand(left) + " " + op + " " + Operand(right) + ")";
+	}
+
+	string Operand(const Expression &expr) const {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			auto index = expr.Cast<BoundReferenceExpression>().Index();
+			if (index >= table.GetColumns().LogicalColumnCount()) {
+				Unsupported();
+			}
+			return Quote(table.GetColumn(LogicalIndex(index)).Name().GetIdentifierName(), '"');
+		}
+		if (expr.IsFoldable()) {
+			return Literal(Evaluate(expr));
+		}
+		if (BoundCastExpression::IsCast(expr)) {
+			auto &cast = expr.Cast<BoundFunctionExpression>();
+			if (!BoundCastExpression::IsTryCast(cast) &&
+			    IsNumericWidening(BoundCastExpression::SourceType(cast), BoundCastExpression::TargetType(cast))) {
+				return Operand(BoundCastExpression::Child(cast));
+			}
+		}
+		Unsupported();
+	}
+
+	string Literal(const Value &value) const {
+		if (value.IsNull()) {
+			return "NULL";
+		}
+		auto &type = value.type();
+		if (type.id() == LogicalTypeId::BOOLEAN) {
+			return BooleanValue::Get(value) ? "TRUE" : "FALSE";
+		}
+		if (type.IsIntegral() || type.id() == LogicalTypeId::DECIMAL) {
+			return value.ToString();
+		}
+		if (type.id() == LogicalTypeId::VARCHAR) {
+			return Quote(StringValue::Get(value), '\'');
+		}
+		if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
+			// Whole numbers up to 2^53 are exact in a DOUBLE; any other value would depend on how the remote reads it.
+			auto number = type.id() == LogicalTypeId::FLOAT ? static_cast<double>(FloatValue::Get(value))
+			                                                : DoubleValue::Get(value);
+			if (std::isfinite(number) && std::trunc(number) == number && std::fabs(number) <= 9007199254740992.0) {
+				return Value::BIGINT(static_cast<int64_t>(number)).ToString();
+			}
+		}
+		Unsupported();
+	}
+
+	//! A NUL would cut the predicate short for an extension that reads it as a C string.
+	string Quote(const string &text, char quote) const {
+		if (text.find('\0') != string::npos) {
+			Unsupported();
+		}
+		return KeywordHelper::WriteQuotedAndEscaped(text, quote);
+	}
+
+	ClientContext &context;
+	const TableCatalogEntry &table;
+};
+
+//! Hands one DELETE to the extension: invokes the delete callback once with the rendered predicate, or reports no
+//! deleted rows without invoking it when the condition can never be true.
+class CV2StorageDelete final : public PhysicalOperator {
+public:
+	CV2StorageDelete(PhysicalPlan &physical_plan, vector<LogicalType> types, TableCatalogEntry &table,
+	                 shared_ptr<CV2StorageCallbacks> callbacks, void *catalog_data, bool can_match, string predicate,
+	                 idx_t estimated_cardinality)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types), estimated_cardinality),
+	      table(table), callbacks(std::move(callbacks)), catalog_data(catalog_data), can_match(can_match),
+	      predicate(std::move(predicate)) {
+	}
+
+	string GetName() const override {
+		return "STORAGE_EXTENSION_DELETE";
+	}
+
+	InsertionOrderPreservingMap<string> ParamsToString() const override {
+		InsertionOrderPreservingMap<string> result;
+		result["Table"] = table.name.GetIdentifierName();
+		return result;
+	}
+
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
+	                                 OperatorSourceInput &input) const override {
+		idx_t row_count = 0;
+		if (can_match) {
+			CV2StorageDeleteInfo info(callbacks, catalog_data, table.ParentSchema().name, table.name, predicate);
+			InvokeStorageCallback(callbacks->delete_rows, info, context.client);
+			row_count = info.out_row_count;
+		}
+		chunk.SetCardinality(1);
+		chunk.SetValue(0, 0, Value::BIGINT(NumericCast<int64_t>(row_count)));
+		return SourceResultType::FINISHED;
+	}
+
+	bool IsSource() const override {
+		return true;
+	}
+
+private:
+	TableCatalogEntry &table;
+	shared_ptr<CV2StorageCallbacks> callbacks;
+	void *catalog_data;
+	bool can_match;
+	string predicate;
+};
+
 class CV2StorageCatalog final : public Catalog {
 public:
 	CV2StorageCatalog(AttachedDatabase &db, string type_name, string path, shared_ptr<CV2StorageCallbacks> callbacks,
@@ -306,8 +831,47 @@ public:
 	}
 	PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
 	                             optional_ptr<PhysicalOperator> plan) override {
-		ThrowReadOnly(GetName());
+		if (!callbacks->CanInsert()) {
+			ThrowReadOnly(GetName());
+		}
+		if (op.return_chunk) {
+			throw NotImplementedException("INSERT ... RETURNING is not supported for databases attached through a C "
+			                              "API storage extension");
+		}
+		if (op.on_conflict_info.action_type != OnConflictAction::THROW) {
+			throw NotImplementedException("INSERT ... ON CONFLICT is not supported for databases attached through a C "
+			                              "API storage extension");
+		}
+		if (!plan) {
+			throw InternalException("INSERT into a storage extension table without an input plan");
+		}
+		if (!op.column_index_map.empty()) {
+			plan = planner.ResolveDefaultsProjection(op, *plan);
+		}
+		auto &insert =
+		    planner.Make<CV2StorageInsert>(op.types, op.table, callbacks, CatalogData(), op.estimated_cardinality);
+		insert.children.push_back(*plan);
+		return insert;
 	}
+	PhysicalOperator &PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op) override {
+		if (!callbacks->CanDelete()) {
+			ThrowReadOnly(GetName());
+		}
+		if (op.return_chunk) {
+			throw NotImplementedException("DELETE ... RETURNING is not supported for databases attached through a C "
+			                              "API storage extension");
+		}
+		if (!op.pushdown_condition) {
+			ThrowDeleteUnsupported(op.table);
+		}
+		// The plan below the delete is not executed: the optimizer may have taken conditions into the scan or
+		// rewritten them using the scan's statistics, so the predicate is rendered from the condition as bound.
+		string predicate;
+		auto can_match = CV2DeletePredicate(context, op.table).Render(*op.pushdown_condition, predicate);
+		return planner.Make<CV2StorageDelete>(op.types, op.table, callbacks, CatalogData(), can_match,
+		                                      std::move(predicate), op.estimated_cardinality);
+	}
+	//! Reached by MERGE INTO, whose delete actions are not pushed down.
 	PhysicalOperator &PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
 	                             PhysicalOperator &plan) override {
 		ThrowReadOnly(GetName());
@@ -315,6 +879,15 @@ public:
 	PhysicalOperator &PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
 	                             PhysicalOperator &plan) override {
 		ThrowReadOnly(GetName());
+	}
+	//! MERGE INTO plans its insert actions through PlanInsert, which would accept them.
+	PhysicalOperator &PlanMergeInto(ClientContext &context, PhysicalPlanGenerator &planner, LogicalMergeInto &op,
+	                                PhysicalOperator &plan) override {
+		if (!callbacks->CanInsert()) {
+			return Catalog::PlanMergeInto(context, planner, op, plan);
+		}
+		throw NotImplementedException("MERGE INTO and INSERT ... ON CONFLICT are not supported for databases attached "
+		                              "through a C API storage extension");
 	}
 
 	DatabaseSize GetDatabaseSize(ClientContext &context) override {
@@ -369,12 +942,40 @@ public:
 		}
 		auto names = TableNames(context);
 		for (auto &table_name : *names) {
+			context.InterruptCheck();
 			optional_ptr<CatalogEntry> entry;
-			try {
-				entry = GetTable(context, table_name);
-			} catch (std::exception &) {
-				// A table that fails to bind is left out of listings; looking it up by name reports why.
-				continue;
+			bool bound = false;
+			{
+				lock_guard<mutex> guard(tables_lock);
+				auto cached = tables.find(table_name);
+				if (cached != tables.end()) {
+					entry = cached->second.get();
+					bound = true;
+				} else {
+					auto failed = failed_in_listing.find(table_name);
+					if (failed != failed_in_listing.end() &&
+					    StorageClockNow() - failed->second < STORAGE_LISTING_FAILED_BIND_RETRY_INTERVAL) {
+						continue;
+					}
+				}
+			}
+			if (!bound) {
+				try {
+					entry = GetTable(context, table_name);
+				} catch (std::exception &ex) {
+					// A cancelled remote call usually fails with an IO error; that says nothing about the table.
+					context.BlockingInterruptCheck();
+					ErrorData error(ex);
+					if (error.Type() == ExceptionType::INTERRUPT) {
+						throw;
+					}
+					// Left out of this listing either way; looking it up by name asks again and reports why.
+					if (IsBindFailure(error)) {
+						lock_guard<mutex> guard(tables_lock);
+						failed_in_listing[table_name] = StorageClockNow();
+					}
+					continue;
+				}
 			}
 			if (entry) {
 				callback(*entry);
@@ -450,6 +1051,18 @@ public:
 	}
 
 private:
+	//! False for errors that say nothing about the table itself.
+	static bool IsBindFailure(const ErrorData &error) {
+		switch (error.Type()) {
+		case ExceptionType::OUT_OF_MEMORY:
+		case ExceptionType::FATAL:
+		case ExceptionType::INTERNAL:
+			return false;
+		default:
+			return true;
+		}
+	}
+
 	//! The listed table names, loaded on first use. A snapshot: listing again replaces it.
 	shared_ptr<const vector<Identifier>> TableNames(ClientContext &context) {
 		{
@@ -541,6 +1154,7 @@ private:
 		}
 
 		lock_guard<mutex> guard(tables_lock);
+		failed_in_listing.erase(table_name);
 		auto entry = tables.find(table_name);
 		if (entry != tables.end()) {
 			// Another connection bound it first.
@@ -559,6 +1173,9 @@ private:
 	identifier_set_t listed;
 	//! A null entry caches a listed table the bind callback declined.
 	identifier_map_t<unique_ptr<CV2StorageTableEntry>> tables;
+	//! When a listed table last failed to bind during a listing. Listings skip it for
+	//! STORAGE_LISTING_FAILED_BIND_RETRY_INTERVAL after that; lookups by name always bind.
+	identifier_map_t<std::chrono::steady_clock::time_point> failed_in_listing;
 };
 
 bool CV2StorageCatalog::EnsureSchemas(optional_ptr<ClientContext> context) {
@@ -1041,6 +1658,165 @@ DUCKDB_V2_ERROR duckdb_v2_storage_bind_info_add_column(duckdb_v2_storage_bind_in
 		auto type_ref = Convert(type);
 		const duckdb::LogicalType &column_type = *type_ref;
 		columns.AddColumn(duckdb::ColumnDefinition(std::move(column_name), column_type));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_extension_set_insert(duckdb_v2_storage_extension_handle storage,
+                                                       duckdb_v2_storage_insert_begin_callback_fn begin,
+                                                       duckdb_v2_storage_insert_append_callback_fn append,
+                                                       duckdb_v2_storage_insert_finish_callback_fn finish,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	DUCKDB_CHECK_ARG(begin);
+	DUCKDB_CHECK_ARG(append);
+	DUCKDB_CHECK_ARG(finish);
+	return WithErrorHandler(err, [&]() {
+		auto &callbacks = *Convert(storage)->callbacks;
+		callbacks.insert_begin = begin;
+		callbacks.insert_append = append;
+		callbacks.insert_finish = finish;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_get_user_data(duckdb_v2_storage_insert_info_handle info, void **data,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->callbacks->UserData(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_get_catalog_data(duckdb_v2_storage_insert_info_handle info, void **data,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->catalog_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_get_schema_name(duckdb_v2_storage_insert_info_handle info,
+                                                              duckdb_v2_identifier_t *schema,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(schema);
+	*schema = duckdb_v2_identifier_t {nullptr, 0};
+	return WithErrorHandler(err, [&]() { *schema = Convert(Convert(info)->schema); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_get_table_name(duckdb_v2_storage_insert_info_handle info,
+                                                             duckdb_v2_identifier_t *table,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(table);
+	*table = duckdb_v2_identifier_t {nullptr, 0};
+	return WithErrorHandler(err, [&]() { *table = Convert(Convert(info)->table); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_get_column_count(duckdb_v2_storage_insert_info_handle info, idx_t *count,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->column_types.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_get_column_name(duckdb_v2_storage_insert_info_handle info, idx_t index,
+                                                              duckdb_v2_identifier_t *name,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	*name = duckdb_v2_identifier_t {nullptr, 0};
+	return WithErrorHandler(err, [&]() {
+		auto &insert = *Convert(info);
+		*name = Convert(insert.column_names[insert.CheckColumnIndex(index)]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_get_column_type(duckdb_v2_storage_insert_info_handle info, idx_t index,
+                                                              duckdb_v2_logical_type_handle *type,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &insert = *Convert(info);
+		*type = Convert(insert.column_types[insert.CheckColumnIndex(index)]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_set_state(duckdb_v2_storage_insert_info_handle info,
+                                                        duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->state->data = duckdb::make_uniq<CV2UserData>(state->ptr, state->destroy, state->equals);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_insert_info_get_state(duckdb_v2_storage_insert_info_handle info, void **state,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		auto &insert = *Convert(info);
+		*state = insert.state->data ? insert.state->data->GetData() : nullptr;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_extension_set_delete(duckdb_v2_storage_extension_handle storage,
+                                                       duckdb_v2_storage_delete_callback_fn callback,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	DUCKDB_CHECK_ARG(callback);
+	return WithErrorHandler(err, [&]() { Convert(storage)->callbacks->delete_rows = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_delete_info_get_user_data(duckdb_v2_storage_delete_info_handle info, void **data,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->callbacks->UserData(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_delete_info_get_catalog_data(duckdb_v2_storage_delete_info_handle info, void **data,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->catalog_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_delete_info_get_schema_name(duckdb_v2_storage_delete_info_handle info,
+                                                              duckdb_v2_identifier_t *schema,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(schema);
+	*schema = duckdb_v2_identifier_t {nullptr, 0};
+	return WithErrorHandler(err, [&]() { *schema = Convert(Convert(info)->schema); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_delete_info_get_table_name(duckdb_v2_storage_delete_info_handle info,
+                                                             duckdb_v2_identifier_t *table,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(table);
+	*table = duckdb_v2_identifier_t {nullptr, 0};
+	return WithErrorHandler(err, [&]() { *table = Convert(Convert(info)->table); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_delete_info_get_predicate(duckdb_v2_storage_delete_info_handle info,
+                                                            duckdb_v2_str *predicate,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(predicate);
+	*predicate = duckdb_v2_str {nullptr, 0};
+	return WithErrorHandler(err, [&]() { *predicate = Convert(Convert(info)->predicate); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_storage_delete_info_set_row_count(duckdb_v2_storage_delete_info_handle info, idx_t count,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		if (count > idx_t(duckdb::NumericLimits<int64_t>::Maximum())) {
+			throw duckdb::InvalidInputException("The row count %llu exceeds the largest BIGINT.", count);
+		}
+		Convert(info)->out_row_count = count;
 	});
 }
 

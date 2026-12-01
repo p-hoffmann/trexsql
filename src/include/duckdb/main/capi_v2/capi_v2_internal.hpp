@@ -42,6 +42,7 @@
 // V2 C API header -- all types use duckdb_v2_ prefix, no collision with V1.
 #include "duckdb_v2.h"
 
+#include <chrono>
 #include <new>
 #include <type_traits>
 
@@ -998,6 +999,15 @@ inline void BuildParameterMap(const duckdb_v2_identifier_t *parameter_names,
 		out[key] = BoundParameterData(*Convert(parameter_values[i]));
 	}
 }
+
+//! How long listings of a storage extension catalog skip a table after its bind failed during a listing.
+constexpr std::chrono::minutes STORAGE_LISTING_FAILED_BIND_RETRY_INTERVAL {5};
+
+//! The steady clock storage extension catalogs measure STORAGE_LISTING_FAILED_BIND_RETRY_INTERVAL with.
+std::chrono::steady_clock::time_point StorageClockNow();
+//! Moves StorageClockNow() forward, so tests can pass the retry interval without waiting for it. A duration that is
+//! not positive is ignored: the clock never runs backwards.
+void StorageClockAdvance(std::chrono::steady_clock::duration by);
 
 } // namespace capiv2
 
