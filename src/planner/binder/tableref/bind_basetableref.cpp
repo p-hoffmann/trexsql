@@ -291,6 +291,7 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		auto table_entry = logical_get->GetTable();
 		auto &col_ids = logical_get->GetMutableColumnIds();
 		if (!table_entry) {
+			global_binder_state->unreported_scan_tables.emplace(table_index, table);
 			bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, ref.Table());
 		} else {
 			bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, *table_entry);

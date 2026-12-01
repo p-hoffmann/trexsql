@@ -209,6 +209,9 @@ struct GlobalBinderState {
 	optional_ptr<TableCatalogEntry> trigger_creation_table;
 	//! Name of the trigger being created (for error messages)
 	Identifier trigger_creation_name;
+	//! Base tables whose scan cannot report the table it reads (LogicalGet::GetTable() is null), by the table index
+	//! of their LogicalGet
+	unordered_map<TableIndex, reference<TableCatalogEntry>> unreported_scan_tables;
 };
 
 //! Bind the parsed query tree to the actual columns present in the catalog.

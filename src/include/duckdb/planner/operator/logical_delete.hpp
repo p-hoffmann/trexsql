@@ -27,6 +27,11 @@ public:
 	bool return_chunk;
 	vector<idx_t> return_columns;
 	vector<unique_ptr<BoundConstraint>> bound_constraints;
+	//! Set only for a table whose scan cannot report the table it reads, and only without USING and subqueries: the
+	//! WHERE condition as bound, before optimization (TRUE without one). Its column references are
+	//! BoundReferenceExpressions holding the table's logical column indexes. For catalogs that delete by condition
+	//! instead of executing the plan below the delete.
+	unique_ptr<Expression> pushdown_condition;
 
 public:
 	void Serialize(Serializer &serializer) const override;
