@@ -165,7 +165,7 @@ QueryResultState BufferedData::ReplenishBuffer(ClientContextLock &context_lock, 
 
 	QueryResultState execution_result;
 	while (!IsObservable(execution_result = Participate(context_lock, result))) {
-		if (execution_result == QueryResultState::BLOCKED) {
+		if (execution_result == QueryResultState::BLOCKED || execution_result == QueryResultState::NO_TASKS_AVAILABLE) {
 			UnblockSinks();
 			cc->WaitForTask(context_lock, result);
 		}
