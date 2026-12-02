@@ -424,7 +424,8 @@ void QueryResult::CompleteInternal(ClientContextLock &lock) {
 	try {
 		QueryResultState state;
 		while (!IsTerminal(state = context->ExecuteTaskInternal(lock, *this))) {
-			if (state == QueryResultState::BLOCKED || state == QueryResultState::READY) {
+			if (state == QueryResultState::BLOCKED || state == QueryResultState::READY ||
+			    state == QueryResultState::NO_TASKS_AVAILABLE) {
 				context->WaitForTask(lock, *this);
 			}
 		}
