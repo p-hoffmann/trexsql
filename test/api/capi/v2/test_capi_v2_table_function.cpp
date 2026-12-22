@@ -2280,4 +2280,174 @@ TEST_CASE("V2 table: named-only parameters and kwargs", "[capi_v2][table_functio
 	duckdb_v2_result_destroy(&result);
 }
 
+// ===========================================================================
+// Dynamic filter pushdown: the filters a join derives from its build side reach the probe-side scan's global init.
+// ===========================================================================
+
+namespace {
+
+// The filters the last global init of dyn_probe() / dyn_plain() received, each rendered by DescribeFilter.
+std::vector<std::string> dyn_filters;
+
+std::string DescribeFilter(duckdb_v2_expression_handle expression, duckdb_v2_error_info_handle *err) {
+	DUCKDB_V2_EXPRESSION_TYPE type = DUCKDB_V2_EXPRESSION_TYPE_INVALID;
+	if (duckdb_v2_expression_get_type(expression, &type, err) != DUCKDB_V2_ERROR_NONE) {
+		return "!";
+	}
+	if (type == DUCKDB_V2_EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+		idx_t column = 0;
+		if (duckdb_v2_expression_column_ref_get_index(expression, &column, err) != DUCKDB_V2_ERROR_NONE) {
+			return "!";
+		}
+		return "#" + std::to_string(column);
+	}
+	if (type == DUCKDB_V2_EXPRESSION_TYPE_VALUE_CONSTANT) {
+		duckdb_v2_value_handle value = nullptr;
+		if (duckdb_v2_expression_constant_get_value(expression, &value, err) != DUCKDB_V2_ERROR_NONE) {
+			return "!";
+		}
+		char text[64];
+		idx_t length = 0;
+		auto rc = duckdb_v2_value_to_string(value, text, sizeof(text), &length, err);
+		duckdb_v2_value_destroy(&value);
+		return rc == DUCKDB_V2_ERROR_NONE ? std::string(text, std::min<idx_t>(length, sizeof(text))) : "!";
+	}
+	std::string op;
+	switch (type) {
+	case DUCKDB_V2_EXPRESSION_TYPE_COMPARE_IN:
+		op = "IN";
+		break;
+	case DUCKDB_V2_EXPRESSION_TYPE_COMPARE_EQUAL:
+		op = "=";
+		break;
+	case DUCKDB_V2_EXPRESSION_TYPE_COMPARE_GREATERTHANOREQUALTO:
+		op = ">=";
+		break;
+	case DUCKDB_V2_EXPRESSION_TYPE_COMPARE_LESSTHANOREQUALTO:
+		op = "<=";
+		break;
+	case DUCKDB_V2_EXPRESSION_TYPE_CONJUNCTION_AND:
+		op = "AND";
+		break;
+	case DUCKDB_V2_EXPRESSION_TYPE_CONJUNCTION_OR:
+		op = "OR";
+		break;
+	default:
+		op = "?" + std::to_string(static_cast<int>(type));
+		break;
+	}
+	idx_t count = 0;
+	if (duckdb_v2_expression_get_child_count(expression, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return "!";
+	}
+	std::vector<std::string> operands;
+	for (idx_t i = 0; i < count; i++) {
+		duckdb_v2_expression_handle child = nullptr;
+		if (duckdb_v2_expression_get_child(expression, i, &child, err) != DUCKDB_V2_ERROR_NONE) {
+			return "!";
+		}
+		operands.push_back(DescribeFilter(child, err));
+	}
+	if (type == DUCKDB_V2_EXPRESSION_TYPE_COMPARE_IN && operands.size() > 1) {
+		// the engine builds the list from a hash set, so its order is arbitrary
+		std::sort(operands.begin() + 1, operands.end(),
+		          [](const std::string &a, const std::string &b) { return std::stoll(a) < std::stoll(b); });
+	}
+	std::string result = "(" + op;
+	for (auto &operand : operands) {
+		result += " " + operand;
+	}
+	return result + ")";
+}
+
+void DynBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
+               duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	ClaimBindCb(info, result, context, err);
+	// an exact, large estimate, so the optimizer builds the join on the other side
+	duckdb_v2_table_function_bind_set_cardinality(result, 100000, true, err);
+}
+
+void DynInitGlobalCb(duckdb_v2_table_function_init_global_info_handle info, duckdb_v2_context_handle,
+                     duckdb_v2_error_info_handle *err) {
+	dyn_filters.clear();
+	idx_t count = 0;
+	if (duckdb_v2_table_function_init_global_get_filter_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		duckdb_v2_expression_handle filter = nullptr;
+		if (duckdb_v2_table_function_init_global_get_filter(info, i, &filter, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		dyn_filters.push_back(DescribeFilter(filter, err));
+	}
+	duckdb_v2_opaque state = {new ClaimGlobal {0}, DeleteClaimGlobal, nullptr};
+	duckdb_v2_table_function_init_global_set_global_state(info, &state, err);
+}
+
+void RegisterDyn(EnvFixture &fx, const char *name, bool dynamic_filter_pushdown) {
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto function = MakeTable(fx.conn, name);
+	TableSigParam(SigOf(function), "n", bigint);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, DynBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_init_global_callback(function, DynInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_exec_callback(function, ClaimExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(function, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_dynamic_filter_pushdown(function, dynamic_filter_pushdown, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_table_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_table_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+} // namespace
+
+TEST_CASE("V2 table: a join hands its key list to the probe-side scan", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterDyn(fx, "dyn_probe", true);
+
+	// A few keys: the scan learns them as an IN list on the column it declared first.
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM dyn_probe(100000) d JOIN (VALUES (3::BIGINT), (7::BIGINT), "
+	                          "(500::BIGINT)) v(k) ON d.i = v.k") == 3);
+	REQUIRE(dyn_filters == std::vector<std::string> {"(IN #0 3 7 500)"});
+
+	// No join, no filter: the query's own predicates do not reach init, they stay with the engine.
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM dyn_probe(1000) WHERE i < 10") == 10);
+	REQUIRE(dyn_filters.empty());
+}
+
+TEST_CASE("V2 table: a join hands its key range to the probe-side scan", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterDyn(fx, "dyn_probe", true);
+
+	// Too many keys for a list: the scan learns their range, even where the engine itself filters with a
+	// prefix-range filter the scan cannot read.
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM dyn_probe(100000) d JOIN range(1000, 1200) r(k) ON d.i = r.k") ==
+	        200);
+	REQUIRE(dyn_filters.size() == 1);
+	REQUIRE(dyn_filters[0] == "(AND (>= #0 1000) (<= #0 1199))");
+}
+
+TEST_CASE("V2 table: a scan without dynamic filter pushdown receives no filters", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterDyn(fx, "dyn_plain", false);
+
+	dyn_filters = {"stale"};
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM dyn_plain(100000) d JOIN (VALUES (3::BIGINT), (7::BIGINT), "
+	                          "(500::BIGINT)) v(k) ON d.i = v.k") == 3);
+	REQUIRE(dyn_filters.empty());
+}
+
+TEST_CASE("V2 table: dynamic filter pushdown null arguments", "[capi_v2][table_function]") {
+	idx_t count = 0;
+	duckdb_v2_expression_handle filter = nullptr;
+	REQUIRE(duckdb_v2_table_function_set_dynamic_filter_pushdown(nullptr, true, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_init_global_get_filter_count(nullptr, &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_init_global_get_filter(nullptr, 0, &filter, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2

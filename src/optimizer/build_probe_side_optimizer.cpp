@@ -117,7 +117,7 @@ static idx_t MaxDynamicFilterTargetCardinality(LogicalOperator &op, const Expres
 
 	vector<JoinFilterPushdownColumn> columns {std::move(column)};
 	vector<PushdownFilterTarget> targets;
-	JoinFilterPushdownOptimizer::GetPushdownFilterTargets(op, std::move(columns), targets);
+	JoinFilterPushdownOptimizer::GetPushdownFilterTargets(op, std::move(columns), targets, true);
 
 	// Dynamic filters are applied at the scan target found here. Estimate the work that the
 	// filter can avoid at that point, even if later filters reduce the cardinality at the join.

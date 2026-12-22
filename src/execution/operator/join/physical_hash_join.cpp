@@ -1920,11 +1920,19 @@ unique_ptr<DataChunk> JoinFilterPushdownInfo::FinalizeFilters(ClientContext &con
 					    PushInFilter(context, info, pushdown_column, *ht, op, filter_idx, filter_col_idx);
 				}
 
+				// a prefix-range filter implies the key range, so the range is only pushed where it is asked for
+				const auto push_key_range = [&]() {
+					if (info.push_key_range && !pushed_in_filter) {
+						CreateDynamicMinMaxFilters(op, info, context, pushdown_column, filter_col_idx, cmp, min_val,
+						                           max_val, condition_type, reconstruct_filter_expression, false);
+					}
+				};
 				static constexpr idx_t SMALL_EXACT_PRF_BITS = 1ULL << 26;
 				if (can_emit_prf && span < SMALL_EXACT_PRF_BITS &&
 				    TryRegisterPrefixRangeFilter(info, context, *ht, op, pushdown_column, filter_col_idx,
 				                                 min_val_before_cast, max_val_before_cast, SMALL_EXACT_PRF_BITS,
 				                                 *gstate)) {
+					push_key_range();
 					continue;
 				}
 
@@ -1938,6 +1946,7 @@ unique_ptr<DataChunk> JoinFilterPushdownInfo::FinalizeFilters(ClientContext &con
 					    TryRegisterPrefixRangeFilter(info, context, *ht, op, pushdown_column, filter_col_idx,
 					                                 min_val_before_cast, max_val_before_cast, bloom_filter_bits,
 					                                 *gstate)) {
+						push_key_range();
 						continue;
 					}
 				}

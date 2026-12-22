@@ -24,8 +24,10 @@ public:
 
 public:
 	void VisitOperator(LogicalOperator &op) override;
+	//! Finds the scans the filters on `columns` can be pushed into. `join_filters` marks filters a join derives at
+	//! runtime, which also reach scans that only take dynamic filters (see `TableFunction::dynamic_filter_pushdown`).
 	static void GetPushdownFilterTargets(LogicalOperator &op, vector<JoinFilterPushdownColumn> columns,
-	                                     vector<PushdownFilterTarget> &targets);
+	                                     vector<PushdownFilterTarget> &targets, bool join_filters = false);
 
 	static bool IsFiltering(const unique_ptr<LogicalOperator> &op);
 

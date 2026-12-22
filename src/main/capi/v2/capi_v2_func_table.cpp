@@ -8,7 +8,18 @@
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/function/scalar/tablefilter_functions.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 
 namespace duckdb::capiv2 {
@@ -148,6 +159,9 @@ public:
 	void *in_user_data = nullptr;
 	void *in_bind_data = nullptr;
 	const vector<column_t> *in_scan_columns = nullptr;
+	//! The filters the engine hands the scan, as plain predicates over the declared columns (see
+	//! CV2TableInitFilters)
+	vector<unique_ptr<Expression>> in_filters;
 
 	duckdb_v2_opaque out_global_state = {};
 	idx_t out_max_threads = 1;
@@ -334,6 +348,7 @@ public:
 	duckdb_v2_table_function_get_bind_info_callback_fn get_bind_info_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 	bool projection_pushdown = false;
+	bool dynamic_filter_pushdown = false;
 
 	Identifier name;
 };
@@ -444,6 +459,144 @@ static auto CV2TableScanColumns(const CV2TableFunctionData &bind_data, const Tab
 	return columns;
 }
 
+static auto CV2ContainsTableFilterFunction(const Expression &expression) -> bool {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    TableFilterFunctions::IsTableFilterFunction(expression.Cast<BoundFunctionExpression>().Function())) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(
+	    expression, [&](const Expression &child) { found = found || CV2ContainsTableFilterFunction(child); });
+	return found;
+}
+
+//! A predicate every row `filter` keeps satisfies, built from plain expression nodes only - or nullptr when nothing
+//! about the filter can be said that way. The engine's runtime filters are internal functions the expression API
+//! cannot look into: an optional filter stands for its child predicate, which the join guarantees for every row it
+//! can match, a dynamic filter for a comparison with its current boundary, and a bloom or prefix-range filter for
+//! nothing at all. The result may keep more rows than the filter, never fewer, so a scan can apply it but the engine
+//! still has to apply the filter itself.
+static auto CV2RelaxTableFilter(const Expression &filter) -> unique_ptr<Expression> {
+	if (filter.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &function = filter.Cast<BoundFunctionExpression>();
+		if (TableFilterFunctions::IsTableFilterFunction(function.Function())) {
+			if (auto child = ExpressionFilter::GetOptionalFilterChild(filter)) {
+				return CV2RelaxTableFilter(*child);
+			}
+			if (function.Function().GetName() != DynamicFilterScalarFun::NAME || !function.BindInfo() ||
+			    function.GetChildren().size() != 1) {
+				return nullptr;
+			}
+			auto &data = function.BindInfo()->Cast<DynamicFilterFunctionData>();
+			if (!data.filter_data || !data.filter_data->initialized.load()) {
+				return nullptr;
+			}
+			ExpressionType comparison_type;
+			Value constant;
+			{
+				annotated_shared_lock<annotated_shared_mutex> lock(data.filter_data->lock);
+				comparison_type = data.filter_data->comparison_type;
+				constant = data.filter_data->constant;
+			}
+			if (CV2ContainsTableFilterFunction(*function.GetChildren()[0])) {
+				return nullptr;
+			}
+			return BoundComparisonExpression::Create(comparison_type, function.GetChildren()[0]->Copy(),
+			                                         make_uniq<BoundConstantExpression>(std::move(constant)));
+		}
+	}
+	switch (filter.GetExpressionType()) {
+	case ExpressionType::CONJUNCTION_AND: {
+		// a conjunct that cannot be expressed is left out, which only widens the conjunction
+		vector<unique_ptr<Expression>> conjuncts;
+		ExpressionIterator::EnumerateChildren(filter, [&](const Expression &child) {
+			if (auto relaxed = CV2RelaxTableFilter(child)) {
+				conjuncts.push_back(std::move(relaxed));
+			}
+		});
+		if (conjuncts.empty()) {
+			return nullptr;
+		}
+		if (conjuncts.size() == 1) {
+			return std::move(conjuncts[0]);
+		}
+		auto result = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+		for (auto &conjunct : conjuncts) {
+			result->GetChildrenMutable().push_back(std::move(conjunct));
+		}
+		return std::move(result);
+	}
+	case ExpressionType::CONJUNCTION_OR: {
+		// a disjunct that cannot be expressed would have to match everything, and so does the disjunction
+		auto result = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+		bool complete = true;
+		ExpressionIterator::EnumerateChildren(filter, [&](const Expression &child) {
+			auto relaxed = complete ? CV2RelaxTableFilter(child) : nullptr;
+			if (!relaxed) {
+				complete = false;
+				return;
+			}
+			result->GetChildrenMutable().push_back(std::move(relaxed));
+		});
+		if (!complete) {
+			return nullptr;
+		}
+		return std::move(result);
+	}
+	default:
+		// anywhere else (under a NOT, inside a comparison) widening a part would not widen the whole
+		if (CV2ContainsTableFilterFunction(filter)) {
+			return nullptr;
+		}
+		return filter.Copy();
+	}
+}
+
+//! Points the column placeholder of a single-column filter at the declared column it filters.
+static auto CV2BindFilterColumn(unique_ptr<Expression> &expression, column_t column) -> void {
+	if (expression->GetExpressionType() == ExpressionType::BOUND_REF) {
+		auto type = expression->GetReturnType();
+		expression =
+		    make_uniq<BoundColumnRefExpression>(std::move(type), ColumnBinding(TableIndex(0), ProjectionIndex(column)));
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expression,
+	                                      [&](unique_ptr<Expression> &child) { CV2BindFilterColumn(child, column); });
+}
+
+//! The filters the engine hands a scan that takes dynamic filters, each as a plain predicate (see
+//! CV2RelaxTableFilter) whose column references index the declared columns. Filters on several columns at once, or
+//! on a virtual column or a nested field, are left out.
+static auto CV2TableInitFilters(const CV2TableFunctionData &bind_data, const TableFunctionInitInput &input)
+    -> vector<unique_ptr<Expression>> {
+	vector<unique_ptr<Expression>> result;
+	if (!bind_data.info->dynamic_filter_pushdown || !input.filters) {
+		return result;
+	}
+	for (auto &entry : *input.filters) {
+		const idx_t position = entry.GetIndex();
+		if (position >= input.column_indexes.size()) {
+			continue;
+		}
+		const auto &column = input.column_indexes[position];
+		if (!column.HasPrimaryIndex() || column.IsVirtualColumn() || column.HasChildren()) {
+			continue;
+		}
+		const auto column_id = column.GetPrimaryIndex();
+		if (column_id >= bind_data.column_types.size() ||
+		    entry.Filter().filter_type != TableFilterType::EXPRESSION_FILTER) {
+			continue;
+		}
+		auto relaxed = CV2RelaxTableFilter(*entry.Filter().Cast<ExpressionFilter>().expr);
+		if (!relaxed) {
+			continue;
+		}
+		CV2BindFilterColumn(relaxed, column_id);
+		result.push_back(std::move(relaxed));
+	}
+	return result;
+}
+
 static auto CV2TableInitGlobal(ClientContext &context, TableFunctionInitInput &input)
     -> unique_ptr<GlobalTableFunctionState> {
 	const auto &bind_data = input.bind_data->Cast<CV2TableFunctionData>();
@@ -460,6 +613,7 @@ static auto CV2TableInitGlobal(ClientContext &context, TableFunctionInitInput &i
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
 	args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
 	args.in_scan_columns = &result->scan_columns;
+	args.in_filters = CV2TableInitFilters(bind_data, input);
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -827,6 +981,7 @@ public:
 			function.get_partition_info = CV2TableGetPartitionInfo;
 		}
 		function.projection_pushdown = info.projection_pushdown;
+		function.dynamic_filter_pushdown = info.dynamic_filter_pushdown;
 		if (info.get_bind_info_cb) {
 			function.get_bind_info = CV2TableGetBindInfo;
 		}
@@ -1030,6 +1185,12 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_pushdown(duckdb_v2_table
 	return WithErrorHandler(err, [&]() { Convert(function)->info.projection_pushdown = enable; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_table_function_set_dynamic_filter_pushdown(duckdb_v2_table_function_handle function,
+                                                                     bool enable, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.dynamic_filter_pushdown = enable; });
+}
+
 DUCKDB_V2_ERROR
 duckdb_v2_table_function_set_filter_pushdown_callback(duckdb_v2_table_function_handle function,
                                                       duckdb_v2_table_function_filter_pushdown_callback_fn callback,
@@ -1150,6 +1311,30 @@ duckdb_v2_table_function_init_global_get_column_index(duckdb_v2_table_function_i
 			    "Index out of bounds in duckdb_v2_table_function_init_global_get_column_index");
 		}
 		*column_index = columns[index];
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_init_global_get_filter_count(duckdb_v2_table_function_init_global_info_handle info,
+                                                      idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->in_filters.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_init_global_get_filter(duckdb_v2_table_function_init_global_info_handle info,
+                                                                idx_t index, duckdb_v2_expression_handle *filter,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(filter);
+	*filter = nullptr;
+	return WithErrorHandler(err, [&]() {
+		const auto &filters = Convert(info)->in_filters;
+		if (index >= filters.size()) {
+			throw duckdb::InvalidInputException(
+			    "Index out of bounds in duckdb_v2_table_function_init_global_get_filter");
+		}
+		*filter = Convert(filters[index].get());
 	});
 }
 

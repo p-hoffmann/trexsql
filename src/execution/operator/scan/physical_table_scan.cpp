@@ -362,7 +362,8 @@ InsertionOrderPreservingMap<string> PhysicalTableScan::ParamsToString() const {
 		result["Filters"] = GetFilterInfo(*table_filters);
 	}
 
-	if (function.filter_pushdown && dynamic_filters && dynamic_filters->HasFilters()) {
+	if ((function.filter_pushdown || function.dynamic_filter_pushdown) && dynamic_filters &&
+	    dynamic_filters->HasFilters()) {
 		result["Dynamic Filters"] = GetFilterInfo(*dynamic_filters->GetFinalTableFilters(*this, nullptr));
 	}
 
