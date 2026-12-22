@@ -558,6 +558,11 @@ public:
 	//! Whether or not the table function can immediately prune out filter columns that are unused in the remainder of
 	//! the query plan, e.g., "SELECT i FROM tbl WHERE j = 42;" - j does not need to leave the table function at all
 	bool filter_prune;
+	//! Whether the join filters the engine derives at runtime (dynamic min/max, IN and bloom filters) may be handed to
+	//! the table function, without the function taking over the query's static filters as `filter_pushdown` does.
+	//! The engine never relies on the function applying them: the join still checks every row. The filters are in
+	//! the `filters` of the init input once the join that produces them has finished its build side.
+	bool dynamic_filter_pushdown;
 	//! Whether or not the table function supports sampling pushdown. If not supported a sample will be taken after the
 	//! table function.
 	bool sampling_pushdown;

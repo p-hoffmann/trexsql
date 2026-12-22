@@ -79,6 +79,10 @@ struct JoinFilterPushdownFilter {
 	vector<JoinFilterPushdownColumn> columns;
 	//! Target scan estimate for filter costing when intervening operators reduce the probe cardinality.
 	idx_t estimated_scan_cardinality = 0;
+	//! Whether the key range is pushed even where a prefix-range filter makes it redundant for the engine: a scan
+	//! that only takes dynamic filters (see `TableFunction::dynamic_filter_pushdown`) may be able to use a range, but
+	//! cannot look into a prefix-range filter.
+	bool push_key_range = false;
 };
 
 struct PushdownFilterTarget {

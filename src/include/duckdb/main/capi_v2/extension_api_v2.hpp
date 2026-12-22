@@ -1530,6 +1530,13 @@ typedef struct {
 	(duckdb_v2_storage_insert_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_storage_insert_info_set_state)
 	(duckdb_v2_storage_insert_info_handle info, duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_init_global_get_filter)
+	(duckdb_v2_table_function_init_global_info_handle info, idx_t index, duckdb_v2_expression_handle *filter,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_init_global_get_filter_count)
+	(duckdb_v2_table_function_init_global_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_dynamic_filter_pushdown)
+	(duckdb_v2_table_function_handle function, bool enable, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -2236,6 +2243,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_storage_insert_info_get_table_name = duckdb_v2_storage_insert_info_get_table_name;
 	result.duckdb_v2_storage_insert_info_get_user_data = duckdb_v2_storage_insert_info_get_user_data;
 	result.duckdb_v2_storage_insert_info_set_state = duckdb_v2_storage_insert_info_set_state;
+	result.duckdb_v2_table_function_init_global_get_filter = duckdb_v2_table_function_init_global_get_filter;
+	result.duckdb_v2_table_function_init_global_get_filter_count =
+	    duckdb_v2_table_function_init_global_get_filter_count;
+	result.duckdb_v2_table_function_set_dynamic_filter_pushdown = duckdb_v2_table_function_set_dynamic_filter_pushdown;
 	return result;
 }
 

@@ -531,6 +531,36 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
     return_type: ERROR
 
+  table_function_set_dynamic_filter_pushdown:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-22" ]
+    description: |
+      Sets whether the table function takes the filters a join derives at runtime. Defaults to false.
+
+      When a join builds a hash table, the engine derives filters on the join keys from it - e.g. the keys' range,
+      or the list of keys when there are few - and hands them to the scans on the other side of the join. With this
+      set, a scan of the function is one of them: the global init callback can read the filters via
+      `[[table_function_init_global_get_filter]]` and use them to read fewer rows, e.g. by sending them to the
+      system it reads from. The filters only ever narrow down rows the join would drop anyway, and the engine keeps
+      checking every row the function produces, so the function may apply any of them, all, or none. The query's
+      own filters are not affected: they still go to `[[table_function_set_filter_pushdown_callback]]`.
+
+      The engine initializes a scan on the probe side of a join after the join has finished its build side, so the
+      filters are complete by the time the global init callback runs. A scan that runs before that, or concurrently
+      (e.g. because it feeds an aggregate below the join), sees fewer filters or none.
+    parameters:
+      function:
+        type: table_function
+        description: The function to configure.
+      enable:
+        type: bool
+        description: Whether the function takes runtime join filters.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
   table_function_set_filter_pushdown_callback:
     lifecycle:
       - [ "unstable", "v2.0.0", "2026-09-03" ]
@@ -824,6 +854,63 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the index of the declared column.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_init_global_get_filter_count:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-22" ]
+    description: |
+      Returns the number of filters the scan may apply.
+
+      Only a function with `[[table_function_set_dynamic_filter_pushdown]]` set receives filters; for any other the
+      count is `0`. Valid indices for `[[table_function_init_global_get_filter]]` are `0` up to (but excluding) this
+      count.
+    parameters:
+      info:
+        type: table_function_init_global_info
+        description: The global init info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of filters.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_init_global_get_filter:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-22" ]
+    description: |
+      Retrieves the filter at the given index.
+
+      Fails if the index is out of bounds. The filter is a bound predicate on one column, evaluating to `BOOLEAN`,
+      built only from nodes the `expression` functions model: comparisons with constants, `IN` lists, `IS NULL`,
+      conjunctions and the like. Its column references index the columns declared with
+      `[[table_function_bind_add_result_column]]`, in declaration order (see `[[expression_column_ref_get_index]]`).
+      The predicate holds for every row the engine needs from the scan, but may hold for more: the engine's own
+      filters can test more precisely than the predicate expresses (e.g. a bloom filter), and those parts are left
+      out. The engine still filters the rows, so applying the predicate is optional. A dynamic filter, whose bound
+      tightens while the query runs, is given with its bound at the time of the call. Borrowed; valid only for the
+      duration of the callback.
+    parameters:
+      info:
+        type: table_function_init_global_info
+        description: The global init info handle.
+      index:
+        type: idx
+        description: The index of the filter to retrieve.
+      filter:
+        type: expression
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed predicate.
       err:
         type: error_info
         indirection: 1
